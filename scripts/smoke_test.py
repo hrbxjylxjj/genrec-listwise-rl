@@ -56,8 +56,9 @@ def main() -> None:
         train_and_score_teacher(data_dir)
         baselines = evaluate_baselines(data_dir, split="test", list_len=list_len, ks=[2, list_len])
         print(f"  Data stats: {stats}")
-        print(f"  Exp 0a Teacher NDCG@{list_len}: {baselines['exp0a_pointwise_teacher'][f'ndcg@{list_len}']}")
-        print(f"  Exp 0b MMR     NDCG@{list_len}: {baselines['exp0b_teacher_plus_mmr'][f'ndcg@{list_len}']} | Streak: {baselines['exp0b_teacher_plus_mmr']['streak_violation_rate']}")
+        print(f"  Exp 0a Ridge   NDCG@{list_len}: {baselines['exp0a_ridge_teacher'][f'ndcg@{list_len}']}")
+        print(f"  Exp 0b GBDT    NDCG@{list_len}: {baselines['exp0b_gbdt_teacher'][f'ndcg@{list_len}']}")
+        print(f"  Exp 0c MMR     NDCG@{list_len}: {baselines['exp0c_gbdt_plus_mmr'][f'ndcg@{list_len}']} | Streak: {baselines['exp0c_gbdt_plus_mmr']['streak_violation_rate']}")
 
         base_cfg = {
             "seed": 42,

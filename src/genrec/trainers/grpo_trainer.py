@@ -19,6 +19,8 @@
 from __future__ import annotations
 
 import json
+import math
+import random
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
@@ -99,23 +101,26 @@ def _compute_sequence_log_probs(
 @torch.no_grad()
 def _chunked_rollout(
     bundle: GenRecModelBundle,
-    rep_ids: torch.Tensor,
-    rep_mask: torch.Tensor,
+    prompt_ids: torch.Tensor,
+    prompt_mask: torch.Tensor,
     list_len: int,
+    group_size: int,
     temperature: float,
     chunk_size: int,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """按 chunk_size 分批执行 Rollout 采样（例如 32 条拆成 4 次 × 8 条），控制峰值显存。"""
+    """利用 Prefix KV-Cache Sharing 按去重 Prompt 分块执行 Rollout（Prefill 算力直降 G 倍！）。"""
     all_slots, all_lps = [], []
-    n = rep_ids.size(0)
-    for s in range(0, n, chunk_size):
+    n_prompts = prompt_ids.size(0)
+    prompt_chunk = max(1, chunk_size // max(group_size, 1))
+    for s in range(0, n_prompts, prompt_chunk):
         slots, lps, _ = constrained_rollout(
             bundle=bundle,
-            prompt_ids=rep_ids[s : s + chunk_size],
-            attention_mask=rep_mask[s : s + chunk_size],
+            prompt_ids=prompt_ids[s : s + prompt_chunk],
+            attention_mask=prompt_mask[s : s + prompt_chunk],
             list_len=list_len,
             temperature=temperature,
             greedy=False,
+            group_size=group_size,
         )
         all_slots.append(slots)
         all_lps.append(lps)
@@ -179,9 +184,13 @@ def run_rl_training(
         streak_penalty=float(rl_cfg.get("streak_penalty", 0.25)),
     )
 
-    # RL 微调学习率通常比 SFT 小一个数量级（如 3e-5 vs 2e-4），避免把 SFT 学好的能力一次冲毁
+    # RL 微调学习率通常比 SFT 小一个数量级，配合温和余弦退火（最低 20%）稳定后段收敛
     trainable_params = [p for p in policy_bundle.model.parameters() if p.requires_grad]
-    optimizer = torch.optim.AdamW(trainable_params, lr=float(rl_cfg.get("learning_rate", 3e-5)), weight_decay=0.01)
+    optimizer = torch.optim.AdamW(trainable_params, lr=float(rl_cfg.get("learning_rate", 5e-5)), weight_decay=0.01)
+    scheduler = torch.optim.lr_scheduler.LambdaLR(
+        optimizer,
+        lr_lambda=lambda s: 0.2 + 0.8 * 0.5 * (1.0 + math.cos(math.pi * min(float(s) / float(max(max_steps, 1)), 1.0))),
+    )
 
     # 彻底冻结参考模型（SFT 初始权重），只做推理算 KL 锚点
     ref_bundle.model.eval()
@@ -189,32 +198,38 @@ def run_rl_training(
         p.requires_grad_(False)
 
     best_score = -1e9
-    cursor = 0
     n_train = len(train_dataset)
+    rng = random.Random(int(cfg.get("seed", 42)))
+    order = list(range(n_train))
+    rng.shuffle(order)
+    cursor = 0
     pbar = tqdm(range(1, max_steps + 1), desc=f"RL[{algorithm.upper()}]", leave=False)
 
     for step in pbar:
-        samples = [train_dataset[(cursor + i) % n_train] for i in range(batch_size)]
-        cursor = (cursor + batch_size) % n_train
+        if cursor + batch_size > n_train:
+            rng.shuffle(order)
+            cursor = 0
+        batch_indices = [order[(cursor + i) % n_train] for i in range(batch_size)]
+        cursor += batch_size
+        samples = [train_dataset[idx] for idx in batch_indices]
 
         prompt_ids, prompt_mask = _pad_prompts(
             [s["prompt_ids"] for s in samples],
             pad_token_id=policy_bundle.tokenizer.pad_token_id,
             device=policy_bundle.device,
         )
-        # 每个用户请求重复 G 次（如 4 个用户 × 每人试排 8 条 = 32 条并行采样）
-        rep_ids = prompt_ids.repeat_interleave(group_size, dim=0)
-        rep_mask = prompt_mask.repeat_interleave(group_size, dim=0)
-
-        # === 第 1 步：Rollout 采样（旧策略 pi_old 试排 G 条无重复列表）===
+        # === 第 1 步：Prefix KV-Cache 共享 Rollout（仅对 B 条 Prompt 做 1 次 Prefill，再共享 KV 采样 G 条列表！）===
         chosen_slots, old_log_probs = _chunked_rollout(
             bundle=policy_bundle,
-            rep_ids=rep_ids,
-            rep_mask=rep_mask,
+            prompt_ids=prompt_ids,
+            prompt_mask=prompt_mask,
             list_len=list_len,
+            group_size=group_size,
             temperature=temperature,
             chunk_size=micro_rollout_bsz,
         )
+        rep_ids = prompt_ids.repeat_interleave(group_size, dim=0)
+        rep_mask = prompt_mask.repeat_interleave(group_size, dim=0)
 
         # === 第 2 步：多目标 Listwise 裁判打分 ===
         r_rel = torch.zeros((batch_size, group_size), dtype=torch.float32, device=policy_bundle.device)
@@ -305,6 +320,7 @@ def run_rl_training(
 
             for k in step_metrics:
                 step_metrics[k] /= float(max(total_inner_chunks, 1))
+            scheduler.step()
 
         avg_log = {
             "stage": "rl_train",

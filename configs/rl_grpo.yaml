@@ -6,24 +6,24 @@ output_dir: "outputs/exp3a_rl_grpo"
 
 rl:
   algorithm: "grpo"                # Scalarized reward -> single group Z-score
-  max_steps: 300
+  max_steps: 400
   batch_size: 4                    # Requests per step (total rollouts = batch_size * group_size = 32)
-  group_size: 8                    # Rollouts G per request
+  group_size: 8                    # Rollouts G per request (Prefix KV-Cache Shared!)
   ppo_epochs: 2                    # Multi-epoch PPO updates so Clip-Higher genuinely activates
   micro_rollout_bsz: 8             # Chunk size for rollout & backward (keeps 24GB 4090 VRAM low)
   learning_rate: 5.0e-5
   max_grad_norm: 1.0
-  temperature: 0.9
+  temperature: 1.15                # Richer exploration so groups sample niche + diverse rollouts
   clip_low: 0.2
   clip_high: 0.28                  # DAPO-style Clip-Higher for better exploration
-  kl_coef: 0.02                    # KL penalty against frozen SFT reference policy
+  kl_coef: 0.015                   # KL penalty against frozen SFT reference policy
   entropy_coef: 0.005              # Anti-entropy-collapse bonus
   dynamic_sampling: true           # Skip zero-variance groups (DAPO dynamic sampling)
   log_every: 10
   eval_every: 50
   # Multi-objective reward weights
   reward_weights:
-    relevance: 0.55                # Position-discounted NDCG relevance
-    diversity: 0.30                # Genre diversity - consecutive streak penalty
-    novelty: 0.15                  # Sparse long-tail novelty bonus
-  streak_penalty: 0.25             # Penalty per consecutive duplicate primary genre
+    relevance: 0.45                # Position-discounted NDCG relevance
+    diversity: 0.35                # Genre diversity - consecutive streak penalty
+    novelty: 0.20                  # Sparse long-tail novelty bonus
+  streak_penalty: 0.45             # Strong penalty per consecutive duplicate primary genre

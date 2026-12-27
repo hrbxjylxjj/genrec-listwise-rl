@@ -1,20 +1,32 @@
-"""Pointwise Teacher (Exp 0a) + Heuristic MMR Diversity Reranker (Exp 0b).
+"""Classical Pointwise Teachers (Exp 0a Ridge & Exp 0b HistGBDT) + Heuristic MMR (Exp 0c).
 
 Serves two purposes:
-1. Strong classical RecSys baseline (Exp 0a & Exp 0b) to compare against LLM-based SFT & RL;
-2. Produces calibrated teacher relevance scores over all M candidates for SFT Rank-KL distillation (Exp 2).
+1. Strong classical RecSys baselines (linear Ridge, nonlinear HistGBDT, and HistGBDT + MMR) to benchmark LLM SFT & RL;
+2. Produces calibrated nonlinear GBDT teacher relevance scores over all M candidates for SFT Rank-KL distillation (Exp 2).
 """
 
 from __future__ import annotations
 
 import json
 import math
+import re
 from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
 import numpy as np
+from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.linear_model import Ridge
+
+_YEAR_RE = re.compile(r"\((\d{4})\)")
+
+
+def _extract_year(title: str) -> float:
+    m = _YEAR_RE.search(title)
+    if not m:
+        return 0.5
+    yr = int(m.group(1))
+    return max(0.0, min(1.0, (yr - 1920) / 100.0))
 
 
 def _extract_pair_features(
@@ -34,11 +46,13 @@ def _extract_pair_features(
     genre_high = Counter()
     primary_total = Counter()
     recency_score = 0.0
+    hist_years = []
     total_hist = max(len(history), 1)
 
     for idx, (hid, rating) in enumerate(history):
         hmeta = items[int(hid)]
         rec_w = (idx + 1) / total_hist
+        hist_years.append(_extract_year(hmeta["title"]))
         for g in hmeta["genres"]:
             genre_total[g] += 1.0
             if rating >= 4.0:
@@ -53,6 +67,10 @@ def _extract_pair_features(
     pop_norm = math.log1p(cand["popularity"]) / max(math.log1p(max_pop), 1e-6)
     novelty = float(cand["novelty"])
     hist_mean_rating = float(np.mean([r for _, r in history])) / 5.0 if history else 0.7
+    item_avg_rating = float(cand.get("avg_rating", 3.5)) / 5.0
+    cand_year = _extract_year(cand["title"])
+    user_mean_year = float(np.mean(hist_years)) if hist_years else 0.7
+    year_gap = abs(cand_year - user_mean_year)
 
     # One-hot primary genre
     g_vec = np.zeros(len(genre_vocab), dtype=np.float32)
@@ -68,6 +86,10 @@ def _extract_pair_features(
             pop_norm,
             novelty,
             hist_mean_rating,
+            item_avg_rating,
+            item_avg_rating - hist_mean_rating,
+            cand_year,
+            year_gap,
             float(len(cand_genres)) / 5.0,
         ],
         dtype=np.float32,
@@ -76,7 +98,7 @@ def _extract_pair_features(
 
 
 def train_and_score_teacher(data_dir: str | Path) -> Dict[str, Any]:
-    """Train Pointwise Ridge Teacher on train split and annotate train/val/test with teacher_scores."""
+    """Train both linear Ridge (Exp 0a) and strong nonlinear HistGBDT (Exp 0b) teachers on train split."""
     path = Path(data_dir)
     raw_items = json.loads((path / "items.json").read_text(encoding="utf-8"))
     items = {int(k): v for k, v in raw_items.items()}
@@ -102,20 +124,35 @@ def train_and_score_teacher(data_dir: str | Path) -> Dict[str, Any]:
             X_train.append(_extract_pair_features(row["history"], int(cid), items, genre_vocab, max_pop))
             y_train.append(float(rel))
 
-    model = Ridge(alpha=1.0)
-    model.fit(np.stack(X_train), np.array(y_train, dtype=np.float32))
+    X_arr = np.stack(X_train)
+    y_arr = np.array(y_train, dtype=np.float32)
 
-    # Score all splits and persist updated jsonl with `teacher_scores`
+    ridge_model = Ridge(alpha=1.0)
+    ridge_model.fit(X_arr, y_arr)
+
+    gbdt_model = HistGradientBoostingRegressor(
+        max_iter=200,
+        max_depth=6,
+        learning_rate=0.08,
+        min_samples_leaf=20,
+        l2_regularization=1.0,
+        random_state=42,
+    )
+    gbdt_model.fit(X_arr, y_arr)
+
+    # Score all splits: strong HistGBDT -> `teacher_scores`, linear Ridge -> `ridge_scores`
     for split_name, rows in [("train", train_rows), ("val", val_rows), ("test", test_rows)]:
         for row in rows:
             feats = np.stack([_extract_pair_features(row["history"], int(cid), items, genre_vocab, max_pop) for cid in row["candidates"]])
-            scores = model.predict(feats).tolist()
-            row["teacher_scores"] = [round(float(s), 5) for s in scores]
+            r_scores = ridge_model.predict(feats).tolist()
+            g_scores = gbdt_model.predict(feats).tolist()
+            row["ridge_scores"] = [round(float(s), 5) for s in r_scores]
+            row["teacher_scores"] = [round(float(s), 5) for s in g_scores]
         with (path / f"{split_name}.jsonl").open("w", encoding="utf-8") as f:
             for row in rows:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
-    return {"num_features": int(len(X_train[0])), "train_pairs": len(X_train)}
+    return {"num_features": int(len(X_train[0])), "train_pairs": len(X_train), "teacher_model": "HistGradientBoostingRegressor"}
 
 
 def mmr_rerank(

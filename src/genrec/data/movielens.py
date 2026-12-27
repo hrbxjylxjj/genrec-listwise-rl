@@ -169,6 +169,9 @@ def build_ranking_samples(
     rng.shuffle(uids)
 
     train_pop_counter: Counter[int] = Counter()
+    train_rating_sum: Dict[int, float] = defaultdict(float)
+    global_rating_sum = 0.0
+    global_rating_cnt = 0
     eligible_uids: List[int] = []
     for uid in uids:
         events = user_events[uid]
@@ -176,18 +179,24 @@ def build_ranking_samples(
             continue
         eligible_uids.append(uid)
         train_cutoff = max(0, len(events) - 2 * window) if len(events) >= max_history + 2 * window else len(events) - window
-        for mid, _, _ in events[:train_cutoff]:
+        for mid, rating, _ in events[:train_cutoff]:
             train_pop_counter[mid] += 1
+            train_rating_sum[mid] += float(rating)
+            global_rating_sum += float(rating)
+            global_rating_cnt += 1
 
-    # Step 2: Compute item popularity & long-tail novelty strictly from training-period counts
+    # Step 2: Compute item popularity, smoothed avg_rating & long-tail novelty strictly from training-period counts
+    global_mean_rating = global_rating_sum / max(global_rating_cnt, 1)
     max_log_pop = math.log1p(max(train_pop_counter.values()) if train_pop_counter else 1)
     genre_to_items: Dict[str, List[int]] = defaultdict(list)
     for mid, meta in items.items():
         cnt = train_pop_counter.get(mid, 0)
         raw_nov = 1.0 - (math.log1p(cnt) / max(max_log_pop, 1e-6))
         meta["popularity"] = int(cnt)
-        # Concentrate novelty on the rarest long-tail items to mirror sparse industrial objectives
-        meta["novelty"] = round(float(max(0.0, (raw_nov - 0.55) / 0.45)), 4)
+        # Bayesian-smoothed item average rating (strictly train-period-only, zero temporal leakage)
+        meta["avg_rating"] = round(float((train_rating_sum.get(mid, 0.0) + 5.0 * global_mean_rating) / (cnt + 5.0)), 4)
+        # Sparse right-skewed novelty: top ~70% head items get 0.0, bottom ~30% long-tail items get (0, 1.0]
+        meta["novelty"] = round(float(max(0.0, (raw_nov - 0.30) / 0.70)), 4)
         genre_to_items[meta["primary_genre"]].append(mid)
 
     all_item_ids = list(items.keys())
@@ -217,7 +226,10 @@ def build_ranking_samples(
         hard_pool = [m for g in fav_genres for m in genre_to_items[g] if m not in exclude]
         if hard_pool:
             n_hard = min(need_neg // 2, len(hard_pool))
-            chosen_hard = rng.choice(hard_pool, size=n_hard, replace=False).tolist()
+            # Popularity-weighted (0.5 power) hard negatives avoid uniform ultra-obscure shortcuts
+            hard_w = np.array([(train_pop_counter.get(m, 0) + 1) ** 0.5 for m in hard_pool], dtype=np.float64)
+            hard_w /= hard_w.sum()
+            chosen_hard = rng.choice(hard_pool, size=n_hard, replace=False, p=hard_w).tolist()
             for m in chosen_hard:
                 if m not in used_neg:
                     neg_ids.append(int(m))

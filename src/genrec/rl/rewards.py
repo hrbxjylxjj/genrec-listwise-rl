@@ -78,9 +78,9 @@ class ListwiseRewardEngine:
                 streaks += 1
         r_div = max(0.0, unique_ratio - self.streak_penalty * (streaks / max(k_len - 1, 1)))
 
-        # 3. 稀疏长尾新颖度（刻意乘 0.25 压小尺度，模拟真实推荐里“稠密点击 vs 稀疏生态/长尾指标”的量纲差）
+        # 3. 稀疏长尾新颖度（刻意乘 0.20 压小尺度，模拟真实推荐里“稠密点击 vs 稀疏生态/长尾指标”的量纲差）
         nov_vals = [float(self.items[int(candidates[s])]["novelty"]) for s in chosen_slots]
-        r_nov = 0.25 * (sum(nov_vals) / float(k_len))
+        r_nov = 0.20 * (sum(nov_vals) / float(k_len))
 
         total = (
             self.weights["relevance"] * r_rel

@@ -60,7 +60,7 @@ def format_ranking_prompt(
         g_str = "/".join(meta["genres"][:2])
         nov = float(meta.get("novelty", 0.0))
         pop = int(meta.get("popularity", 0))
-        pop_tag = "niche" if nov >= 0.45 else ("high" if pop >= 300 else "mid")
+        pop_tag = "niche" if nov >= 0.30 else ("high" if pop >= 300 else "mid")
         if teacher_scores is not None:
             feat_str = f"score={float(teacher_scores[slot_idx]):.2f} pop={pop_tag}"
         else:

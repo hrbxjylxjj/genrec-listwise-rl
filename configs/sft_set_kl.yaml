@@ -14,8 +14,8 @@ sft:
   max_grad_norm: 1.0
   log_every: 25
   eval_every: 200
-  # Multi-component SFT loss decomposition
-  w_ntp: 0.5
-  w_set: 0.5                       # Rewards all remaining positive targets at step t
-  w_rank_kl: 0.5                   # Distills fine-grained z-normalized teacher ranking across all M candidates
+  # Multi-component SFT loss decomposition (distilling from strong HistGBDT Teacher)
+  w_ntp: 0.4
+  w_set: 0.4                       # Rewards all remaining positive targets at step t
+  w_rank_kl: 0.4                   # Distills fine-grained z-normalized HistGBDT teacher ranking across all M candidates
   kl_temperature: 1.0

@@ -146,3 +146,28 @@ def test_rl_policy_loss_zero_kl_and_asymmetric_clip_higher() -> None:
     assert m["clip_frac"] > 0.0
     assert m["kl_div"] > 0.0
     assert lp_new.grad is not None and torch.isfinite(lp_new.grad).all()
+
+
+def test_prefix_kv_cache_sharing_matches_naive_rollout() -> None:
+    """Prefix KV-Cache Sharing (group_size=4) must produce exact same greedy outputs & log-probs as naive repeat."""
+    torch.manual_seed(11)
+    bundle = build_tiny_smoke_model(num_candidates=10)
+    prompt_ids = torch.randint(3, 40, (2, 14))
+    attn_mask = torch.ones_like(prompt_ids)
+    g = 4
+
+    slots_shared, lp_shared, ent_shared = constrained_rollout(
+        bundle, prompt_ids, attn_mask, list_len=5, greedy=True, group_size=g
+    )
+    slots_naive, lp_naive, ent_naive = constrained_rollout(
+        bundle,
+        prompt_ids.repeat_interleave(g, dim=0),
+        attn_mask.repeat_interleave(g, dim=0),
+        list_len=5,
+        greedy=True,
+        group_size=1,
+    )
+
+    assert torch.equal(slots_shared, slots_naive)
+    assert torch.allclose(lp_shared, lp_naive, atol=1e-5)
+    assert torch.allclose(ent_shared, ent_naive, atol=1e-5)

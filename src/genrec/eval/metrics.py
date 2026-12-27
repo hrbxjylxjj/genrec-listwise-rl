@@ -137,21 +137,27 @@ def evaluate_baselines(
     list_len: int = 6,
     ks: Optional[Sequence[int]] = None,
 ) -> Dict[str, Dict[str, float]]:
-    """Evaluate Exp 0a (Pointwise Teacher) and Exp 0b (Teacher + MMR) baselines."""
+    """Evaluate Exp 0a (Linear Ridge), Exp 0b (Strong HistGBDT Teacher), and Exp 0c (GBDT + MMR)."""
     path = Path(data_dir)
     raw_items = json.loads((path / "items.json").read_text(encoding="utf-8"))
     items = {int(k): v for k, v in raw_items.items()}
     rows = [json.loads(line) for line in (path / f"{split}.jsonl").open("r", encoding="utf-8") if line.strip()]
 
-    teacher_preds = []
+    ridge_preds = []
+    gbdt_preds = []
     mmr_preds = []
+    has_ridge = bool(rows and "ridge_scores" in rows[0])
     for row in rows:
         scores = row["teacher_scores"]
-        order = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)[:list_len]
-        teacher_preds.append(order)
+        gbdt_preds.append(sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)[:list_len])
         mmr_preds.append(mmr_rerank(row["candidates"], scores, items, list_len=list_len))
+        if has_ridge:
+            rscores = row["ridge_scores"]
+            ridge_preds.append(sorted(range(len(rscores)), key=lambda i: rscores[i], reverse=True)[:list_len])
 
-    return {
-        "exp0a_pointwise_teacher": evaluate_predictions(rows, teacher_preds, items, list_len=list_len, ks=ks),
-        "exp0b_teacher_plus_mmr": evaluate_predictions(rows, mmr_preds, items, list_len=list_len, ks=ks),
-    }
+    out: Dict[str, Dict[str, float]] = {}
+    if has_ridge:
+        out["exp0a_ridge_teacher"] = evaluate_predictions(rows, ridge_preds, items, list_len=list_len, ks=ks)
+    out["exp0b_gbdt_teacher"] = evaluate_predictions(rows, gbdt_preds, items, list_len=list_len, ks=ks)
+    out["exp0c_gbdt_plus_mmr"] = evaluate_predictions(rows, mmr_preds, items, list_len=list_len, ks=ks)
+    return out

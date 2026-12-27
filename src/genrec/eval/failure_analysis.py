@@ -38,19 +38,24 @@ def _measure_shuffle_invariance(
     for i in range(n):
         row = dataset.rows[i]
         cands_a = list(row["candidates"])
-        cands_b = list(row["candidates"])
-        rng.shuffle(cands_b)
+        tscores_a = list(row.get("teacher_scores", row["relevances"]))
+        perm = list(range(len(cands_a)))
+        rng.shuffle(perm)
+        cands_b = [cands_a[j] for j in perm]
+        tscores_b = [tscores_a[j] for j in perm]
 
-        def decode_items(cands: List[int]) -> set[int]:
-            prompt = format_ranking_prompt(row["history"], cands, dataset.items, dataset.cand_tokens, list_len)
+        def decode_items(cands: List[int], tscores: List[float]) -> set[int]:
+            prompt = format_ranking_prompt(
+                row["history"], cands, dataset.items, dataset.cand_tokens, list_len, teacher_scores=tscores
+            )
             p_ids = bundle.tokenizer.encode(prompt, add_special_tokens=True)[-dataset.max_prompt_tokens :]
             t_ids = torch.tensor([p_ids], dtype=torch.long, device=bundle.device)
             t_mask = torch.ones_like(t_ids)
             slots, _, _ = constrained_rollout(bundle, t_ids, t_mask, list_len=list_len, greedy=True)
             return {cands[s] for s in slots[0].cpu().tolist()}
 
-        set_a = decode_items(cands_a)
-        set_b = decode_items(cands_b)
+        set_a = decode_items(cands_a, tscores_a)
+        set_b = decode_items(cands_b, tscores_b)
         jacc = len(set_a & set_b) / max(len(set_a | set_b), 1)
         overlaps.append(jacc)
 

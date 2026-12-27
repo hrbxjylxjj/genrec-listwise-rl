@@ -45,9 +45,11 @@ def format_ranking_prompt(
     items: Dict[int, Dict[str, Any]],
     cand_tokens: List[str],
     list_len: int,
+    teacher_scores: Optional[List[float]] = None,
+    max_history: int = 8,
 ) -> str:
     hist_lines = []
-    for hid, rating in history:
+    for hid, rating in history[-max_history:]:
         meta = items[int(hid)]
         g_str = "/".join(meta["genres"][:2])
         hist_lines.append(f"- {meta['title']} [{g_str}] (rating:{int(rating)})")
@@ -56,12 +58,18 @@ def format_ranking_prompt(
     for slot_idx, cid in enumerate(candidates):
         meta = items[int(cid)]
         g_str = "/".join(meta["genres"][:2])
-        tail_tag = " [niche]" if meta["novelty"] >= 0.45 else ""
-        cand_lines.append(f"[{cand_tokens[slot_idx]}] {meta['title']} [{g_str}]{tail_tag}")
+        nov = float(meta.get("novelty", 0.0))
+        pop = int(meta.get("popularity", 0))
+        pop_tag = "niche" if nov >= 0.45 else ("high" if pop >= 300 else "mid")
+        if teacher_scores is not None:
+            feat_str = f"(score:{float(teacher_scores[slot_idx]):.2f}, pop:{pop_tag})"
+        else:
+            feat_str = f"(pop:{pop_tag})"
+        cand_lines.append(f"[{cand_tokens[slot_idx]}] {meta['title']} [{g_str}] {feat_str}")
 
     return (
         "Task: Rank the best ordered list of "
-        f"{list_len} movies for the user balancing relevance, genre diversity (avoid consecutive duplicate genres), and niche discovery.\n"
+        f"{list_len} movies for the user balancing upstream relevance score, genre diversity (avoid consecutive duplicate genres), and niche discovery.\n"
         "User Recent History:\n"
         + "\n".join(hist_lines)
         + "\nCandidate Movies:\n"
@@ -121,7 +129,12 @@ class RankingDataset(Dataset):
         target_token_ids = [self.cand_token_ids[s] for s in target_slots]
 
         prompt = format_ranking_prompt(
-            row["history"], candidates, self.items, self.cand_tokens, self.list_len
+            row["history"],
+            candidates,
+            self.items,
+            self.cand_tokens,
+            self.list_len,
+            teacher_scores=teacher_scores,
         )
         prompt_ids = self.tokenizer.encode(prompt, add_special_tokens=True)
         if len(prompt_ids) > self.max_prompt_tokens:

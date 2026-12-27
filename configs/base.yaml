@@ -7,7 +7,7 @@ data:
   raw_dir: "data/raw"
   num_candidates: 30               # Candidate pool size M (slot tokens <CAND_00>..<CAND_29>)
   list_len: 6                      # Output list length K
-  max_history: 15                  # Recent user interactions included in prompt
+  max_history: 8                   # Recent user interactions included in prompt
   min_user_interactions: 25
   max_train_samples: 8000          # Fast 4090 budget (~15-25 min/epoch); set null for full
   max_val_samples: 1000

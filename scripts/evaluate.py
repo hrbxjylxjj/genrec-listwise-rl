@@ -31,8 +31,9 @@ def main() -> None:
     dcfg = cfg["data"]
     data_dir = Path(dcfg["data_dir"])
     list_len = int(dcfg["list_len"])
+    eval_ks = cfg.get("eval", {}).get("ks", [3, list_len])
 
-    baselines = evaluate_baselines(data_dir, split="test", list_len=list_len)
+    baselines = evaluate_baselines(data_dir, split="test", list_len=list_len, ks=eval_ks)
     bundles = {}
     first_tokenizer = None
     for spec in args.checkpoints:

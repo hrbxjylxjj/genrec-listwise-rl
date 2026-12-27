@@ -19,4 +19,3 @@ sft:
   w_set: 0.5                       # Rewards all remaining positive targets at step t
   w_rank_kl: 0.2                   # Distills fine-grained teacher ranking across all M candidates
   kl_temperature: 1.0
-  candidate_only_ce: true

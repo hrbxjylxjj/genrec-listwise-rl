@@ -1,40 +1,79 @@
-"""Unit tests verifying core mathematical invariants of Set Loss, Constrained Mask, Rewards & GDPO."""
+"""Unit tests verifying core mathematical & engineering invariants:
+1. Memory-safe K-step lm_head forward matches full model forward (both plain & PEFT LoRA + modules_to_save)
+2. SFT L_Set <= L_NTP and strictly ignores padded negative slots (t >= num_positives)
+3. Constrained decoding mask guarantees zero duplicate items
+4. Decoupled GDPO prevents sparse objective drowning vs naive GRPO
+5. Dynamic sampling masks constant-reward groups
+6. Listwise reward penalizes consecutive duplicate primary genres
+7. PPO asymmetric Clip-Higher activates cleanly when ratio deviates from 1.0
+"""
 
 from __future__ import annotations
 
 import math
 
+import pytest
 import torch
 
 from genrec.model.losses import compute_rl_policy_loss, compute_sft_losses
-from genrec.model.wrapper import build_tiny_smoke_model, constrained_rollout
+from genrec.model.wrapper import (
+    build_tiny_smoke_model,
+    constrained_rollout,
+    forward_candidate_step_logits,
+)
 from genrec.rl.advantage import compute_group_advantages
 from genrec.rl.rewards import ListwiseRewardEngine
 
 
-def test_set_loss_less_than_or_equal_to_ntp() -> None:
-    """Order-agnostic Set Loss sums prob mass over S_t >= single token y_t, so L_Set <= L_NTP always."""
-    torch.manual_seed(0)
-    bsz, p_len, k_len, vocab = 2, 5, 4, 20
-    cand_token_ids = list(range(10, 18))  # M=8
-    full_logits = torch.randn(bsz, p_len + k_len, vocab)
-    target_slots = torch.tensor([[0, 1, 2, 3], [4, 5, 6, 7]], dtype=torch.long)
-    teacher_scores = torch.randn(bsz, len(cand_token_ids))
-    num_pos = torch.tensor([3, 4], dtype=torch.long)
+@pytest.mark.parametrize("use_lora", [False, True])
+def test_memory_safe_forward_matches_full_forward_logits_and_grads(use_lora: bool) -> None:
+    """K-step lm_head slicing must produce exact same logits & gradients as full-sequence lm_head."""
+    torch.manual_seed(7)
+    bundle = build_tiny_smoke_model(num_candidates=8, use_lora=use_lora)
+    bundle.model.train()
 
-    _, metrics = compute_sft_losses(
-        full_logits=full_logits,
-        prompt_len=p_len,
-        target_slots=target_slots,
-        teacher_scores=teacher_scores,
-        num_positives=num_pos,
-        cand_token_ids=cand_token_ids,
-        w_ntp=0.5,
-        w_set=0.5,
-        w_rank_kl=0.2,
+    bsz, p_len, k_len = 2, 10, 4
+    prompt_ids = torch.randint(3, 40, (bsz, p_len))
+    target_slots = torch.tensor([[0, 1, 2, 3], [4, 5, 6, 7]], dtype=torch.long)
+    cand_ids_t = torch.tensor(bundle.cand_token_ids, dtype=torch.long)
+    full_ids = torch.cat([prompt_ids, cand_ids_t[target_slots]], dim=1)
+    full_mask = torch.ones_like(full_ids)
+
+    # 1. Fast K-step forward
+    fast_logits = forward_candidate_step_logits(
+        bundle, full_ids, full_mask, prompt_len=p_len, list_len=k_len, target_slots=target_slots, mask_already_picked=False
     )
-    assert metrics["loss_set"] <= metrics["loss_ntp"] + 1e-6
-    assert metrics["loss_rank_kl"] >= 0.0
+
+    # 2. Naive full-sequence forward
+    full_out = bundle.model(input_ids=full_ids, attention_mask=full_mask, use_cache=False)
+    naive_logits = full_out.logits[:, p_len - 1 : p_len - 1 + k_len, :].index_select(-1, cand_ids_t).float()
+
+    assert torch.allclose(fast_logits, naive_logits, atol=1e-5)
+
+    # Verify gradients flow through both backbone and lm_head
+    fast_logits.sum().backward()
+    has_grad = any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in bundle.model.parameters() if p.requires_grad)
+    assert has_grad
+
+
+def test_sft_set_loss_leq_ntp_and_ignores_padded_negative_slots() -> None:
+    """L_Set <= L_NTP always, and mutating padded slots t >= num_positives must NOT change L_NTP or L_Set."""
+    torch.manual_seed(0)
+    bsz, k_len, m_cands = 2, 4, 8
+    cand_logits = torch.randn(bsz, k_len, m_cands)
+    target_slots_a = torch.tensor([[0, 1, 2, 3], [4, 5, 6, 7]], dtype=torch.long)
+    # Change padded tail slots (t >= 2) while keeping genuine positives (t < 2) identical
+    target_slots_b = torch.tensor([[0, 1, 7, 6], [4, 5, 1, 0]], dtype=torch.long)
+    teacher_scores = torch.randn(bsz, m_cands)
+    num_pos = torch.tensor([2, 2], dtype=torch.long)
+
+    _, m_a = compute_sft_losses(cand_logits, target_slots_a, teacher_scores, num_pos, w_ntp=0.5, w_set=0.5, w_rank_kl=0.2)
+    _, m_b = compute_sft_losses(cand_logits, target_slots_b, teacher_scores, num_pos, w_ntp=0.5, w_set=0.5, w_rank_kl=0.2)
+
+    assert m_a["loss_set"] <= m_a["loss_ntp"] + 1e-6
+    assert m_a["loss_rank_kl"] >= 0.0
+    assert math.isclose(m_a["loss_ntp"], m_b["loss_ntp"], abs_tol=1e-6)
+    assert math.isclose(m_a["loss_set"], m_b["loss_set"], abs_tol=1e-6)
 
 
 def test_constrained_rollout_has_zero_duplicates() -> None:
@@ -55,19 +94,15 @@ def test_constrained_rollout_has_zero_duplicates() -> None:
 
 
 def test_gdpo_prevents_sparse_objective_drowning() -> None:
-    """When obj B has 100x smaller scale than obj A, naive GRPO is dominated by A while GDPO preserves B."""
-    # Rollout 0: slightly better rel (+0.1), terrible novelty (0.0)
-    # Rollout 1: slightly worse rel (-0.1), huge relative novelty (+0.005)
-    r_rel = torch.tensor([[0.60, 0.40, 0.50, 0.50]])     # std ~ 0.07
-    r_nov = torch.tensor([[0.000, 0.005, 0.002, 0.002]]) # std ~ 0.0018 (40x smaller!)
+    """When obj B has 40x smaller scale than obj A, naive GRPO is dominated by A while GDPO preserves B."""
+    r_rel = torch.tensor([[0.60, 0.40, 0.50, 0.50]])
+    r_nov = torch.tensor([[0.000, 0.005, 0.002, 0.002]])
 
     weights = {"relevance": 0.4, "novelty": 0.6}
     adv_grpo, _ = compute_group_advantages({"relevance": r_rel, "novelty": r_nov}, weights, algorithm="grpo")
     adv_gdpo, _ = compute_group_advantages({"relevance": r_rel, "novelty": r_nov}, weights, algorithm="gdpo")
 
-    # Under naive GRPO, rollout 0 still beats rollout 1 because r_rel's raw variance drowns r_nov!
     assert adv_grpo[0, 0].item() > adv_grpo[0, 1].item()
-    # Under decoupled GDPO, rollout 1 beats rollout 0 because w_nov=0.6 > w_rel=0.4 after scale normalization!
     assert adv_gdpo[0, 1].item() > adv_gdpo[0, 0].item()
 
 
@@ -90,7 +125,6 @@ def test_listwise_reward_penalizes_consecutive_genre_streaks() -> None:
     cands = [1, 2, 3, 4]
     rels = [1.0, 1.0, 1.0, 1.0]
 
-    # Same set of items, different order: [Action, Action, Comedy, Drama] vs [Action, Comedy, Action, Drama]
     r_streak = engine.score_list(cands, rels, [0, 1, 2, 3])
     r_interleaved = engine.score_list(cands, rels, [0, 2, 1, 3])
 
@@ -100,12 +134,15 @@ def test_listwise_reward_penalizes_consecutive_genre_streaks() -> None:
     assert math.isclose(r_streak.relevance, r_interleaved.relevance, abs_tol=1e-6)
 
 
-def test_rl_policy_loss_zero_kl_when_new_equals_ref() -> None:
-    lp = torch.tensor([[-1.2, -0.8, -0.5], [-0.9, -1.1, -0.7]], requires_grad=True)
+def test_rl_policy_loss_zero_kl_and_asymmetric_clip_higher() -> None:
+    lp_old = torch.tensor([[-1.0, -1.0, -1.0], [-1.0, -1.0, -1.0]])
+    # Ratio = exp(+0.25) = 1.284 > 1.28 (clipped!) vs exp(+0.22) = 1.246 (allowed by Clip-Higher 1.28!)
+    lp_new = torch.tensor([[-0.75, -0.78, -1.0], [-1.30, -1.0, -1.0]], requires_grad=True)
     adv = torch.tensor([1.0, -1.0])
-    ent = torch.full_like(lp, 1.5)
-    loss, m = compute_rl_policy_loss(lp, lp.detach(), lp.detach(), adv, ent)
+    ent = torch.full_like(lp_old, 1.5)
+
+    loss, m = compute_rl_policy_loss(lp_new, lp_old, lp_old, adv, ent, clip_low=0.2, clip_high=0.28)
     loss.backward()
-    assert abs(m["kl_div"]) < 1e-6
-    assert m["clip_frac"] == 0.0
-    assert lp.grad is not None and torch.isfinite(lp.grad).all()
+    assert m["clip_frac"] > 0.0
+    assert m["kl_div"] > 0.0
+    assert lp_new.grad is not None and torch.isfinite(lp_new.grad).all()

@@ -1,4 +1,4 @@
-# Exp 1: Pure NTP SFT baseline (standard autoregressive Cross-Entropy)
+# Exp 1: Pure NTP SFT baseline (standard autoregressive Cross-Entropy over genuine positives)
 base_config: "configs/base.yaml"
 exp_name: "exp1_sft_ntp"
 output_dir: "outputs/exp1_sft_ntp"
@@ -19,4 +19,3 @@ sft:
   w_set: 0.0
   w_rank_kl: 0.0
   kl_temperature: 1.0
-  candidate_only_ce: true          # Restrict logits to the M candidate index tokens

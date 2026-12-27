@@ -24,13 +24,16 @@ def main() -> None:
 
     dcfg = cfg["data"]
     dataset = args.dataset or dcfg["dataset"]
+    list_len = int(dcfg["list_len"])
+    eval_ks = cfg.get("eval", {}).get("ks", [3, list_len])
+
     print(f"[Prepare] Building ranking dataset: {dataset} ...")
     stats = build_ranking_samples(
         dataset=dataset,
         raw_dir=dcfg["raw_dir"],
         out_dir=dcfg["data_dir"],
         num_candidates=int(dcfg["num_candidates"]),
-        list_len=int(dcfg["list_len"]),
+        list_len=list_len,
         max_history=int(dcfg["max_history"]),
         min_user_interactions=int(dcfg.get("min_user_interactions", 25)),
         max_train_samples=dcfg.get("max_train_samples"),
@@ -45,7 +48,7 @@ def main() -> None:
     print(f"[Prepare] Teacher trained: {t_stats}")
 
     print("[Prepare] Evaluating Exp 0a (Pointwise Teacher) & Exp 0b (Teacher + MMR) ...")
-    baselines = evaluate_baselines(dcfg["data_dir"], split="test", list_len=int(dcfg["list_len"]))
+    baselines = evaluate_baselines(dcfg["data_dir"], split="test", list_len=list_len, ks=eval_ks)
     out_file = Path(dcfg["data_dir"]) / "baseline_metrics.json"
     out_file.write_text(json.dumps(baselines, indent=2), encoding="utf-8")
     print(json.dumps(baselines, indent=2))

@@ -1,14 +1,15 @@
-"""LLM + LoRA + Single Candidate-Index Token Expansion + Constrained Listwise Decoding.
+"""LLM + LoRA + Single Candidate-Index Token Expansion + Memory-Safe Candidate Forward & Constrained Decoding.
 
-Core design:
-- Expands the LLM vocabulary with M special index tokens `<CAND_00> .. <CAND_{M-1}>`.
-- Initializes new token embeddings from the mean of existing embeddings (zero-shock startup).
-- Enforces step-wise constrained decoding masks during both greedy inference and stochastic RL rollouts,
-  guaranteeing zero duplicate items and zero out-of-pool hallucinations.
+Key memory optimization (critical for 24GB RTX 4090):
+- Instead of projecting the full `[B, P + K, H]` sequence through the 152k-vocab `lm_head`
+  (which would allocate ~17.5 GB just for logits at B*G=32, P=900!), we extract ONLY the
+  `K` decision-step hidden states `[B, K, H]` (or `[B, 1, H]` during decoding) BEFORE applying
+  `lm_head`, cutting logits memory by >100x while keeping gradients 100% exact.
 """
 
 from __future__ import annotations
 
+import inspect
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,7 +41,6 @@ class SimpleCharTokenizer:
         self.eos_token = "<EOS>"
         self.unk_token = "<UNK>"
         vocab = [self.pad_token, self.eos_token, self.unk_token]
-        # Printable ASCII + basic punctuation
         vocab.extend([chr(c) for c in range(32, 127)] + ["\n"])
         self.cand_tokens = make_candidate_tokens(num_candidates)
         vocab.extend(self.cand_tokens)
@@ -106,6 +106,76 @@ def _init_added_embeddings(model: nn.Module, old_vocab_size: int) -> None:
             out_emb.weight[old_vocab_size:] = mean_out
 
 
+def _get_backbone_and_head(model: nn.Module) -> Tuple[Optional[nn.Module], Optional[nn.Module]]:
+    """Return (transformer_backbone, lm_head) preserving LoRA & ModulesToSaveWrapper if wrapped by PEFT."""
+    inner = model.get_base_model() if isinstance(model, PeftModel) else model
+    backbone = getattr(inner, "model", None)
+    lm_head = model.get_output_embeddings()
+    return backbone, lm_head
+
+
+def _backbone_forward(
+    backbone: nn.Module,
+    input_ids: torch.Tensor,
+    attention_mask: torch.Tensor,
+    cache: Any = None,
+    use_cache: bool = False,
+) -> Tuple[torch.Tensor, Any]:
+    """Forward through transformer backbone handling both transformers 4.x (`past_key_values`) and 5.x (`cache`)."""
+    sig_params = inspect.signature(backbone.forward).parameters
+    kwargs: Dict[str, Any] = {
+        "input_ids": input_ids,
+        "attention_mask": attention_mask,
+        "use_cache": use_cache,
+    }
+    if cache is not None:
+        if "cache" in sig_params:
+            kwargs["cache"] = cache
+        else:
+            kwargs["past_key_values"] = cache
+    out = backbone(**kwargs)
+    next_cache = getattr(out, "past_key_values", None)
+    if next_cache is None:
+        next_cache = getattr(out, "cache", None)
+    return out.last_hidden_state, next_cache
+
+
+def forward_candidate_step_logits(
+    bundle: GenRecModelBundle,
+    input_ids: torch.Tensor,
+    attention_mask: torch.Tensor,
+    prompt_len: int,
+    list_len: int,
+    target_slots: torch.Tensor,
+    mask_already_picked: bool = True,
+) -> torch.Tensor:
+    """Memory-safe forward pass returning ONLY [B, K, M] candidate logits (never materializing [B, P+K, V])."""
+    device = input_ids.device
+    cand_ids_t = torch.tensor(bundle.cand_token_ids, dtype=torch.long, device=device)
+    backbone, lm_head = _get_backbone_and_head(bundle.model)
+
+    if backbone is not None and lm_head is not None:
+        hidden, _ = _backbone_forward(backbone, input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+        # Slice ONLY the K decision positions before multiplying by lm_head!
+        step_hidden = hidden[:, prompt_len - 1 : prompt_len - 1 + list_len, :]  # [B, K, H]
+        step_logits = lm_head(step_hidden)  # [B, K, V] — >100x smaller than [B, P+K, V]!
+    else:
+        outputs = bundle.model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+        step_logits = outputs.logits[:, prompt_len - 1 : prompt_len - 1 + list_len, :]
+
+    cand_logits = step_logits.index_select(dim=-1, index=cand_ids_t).float()  # [B, K, M]
+
+    if mask_already_picked and list_len > 1:
+        bsz, k_len, num_cands = cand_logits.shape
+        picked_mask = torch.zeros((bsz, k_len, num_cands), dtype=torch.bool, device=device)
+        for t in range(1, k_len):
+            prev_slots = target_slots[:, :t]
+            picked_mask[:, t, :].scatter_(dim=1, index=prev_slots, value=True)
+        cand_logits = cand_logits.masked_fill(picked_mask, -1e9)
+
+    return cand_logits
+
+
 def load_genrec_model(
     cfg: Dict[str, Any],
     device: torch.device,
@@ -165,6 +235,7 @@ def load_genrec_model(
 def build_tiny_smoke_model(
     num_candidates: int = 12,
     device: Optional[torch.device] = None,
+    use_lora: bool = False,
 ) -> GenRecModelBundle:
     """Build a tiny 2-layer Qwen2 model in RAM for fast, zero-download CPU verification."""
     dev = device or torch.device("cpu")
@@ -180,7 +251,18 @@ def build_tiny_smoke_model(
         pad_token_id=tokenizer.pad_token_id,
         eos_token_id=tokenizer.eos_token_id,
     )
-    model = Qwen2ForCausalLM(qcfg).to(dev)
+    model: nn.Module = Qwen2ForCausalLM(qcfg).to(dev)
+    if use_lora:
+        lora_cfg = LoraConfig(
+            r=4,
+            lora_alpha=8,
+            lora_dropout=0.0,
+            target_modules=["q_proj", "v_proj"],
+            modules_to_save=["embed_tokens", "lm_head"],
+            bias="none",
+            task_type="CAUSAL_LM",
+        )
+        model = get_peft_model(model, lora_cfg).to(dev)
     cand_token_ids = [tokenizer.convert_tokens_to_ids(t) for t in tokenizer.cand_tokens]
     return GenRecModelBundle(
         model=model,
@@ -262,17 +344,7 @@ def constrained_rollout(
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Generate K strictly duplicate-free candidate slots using KV cache & step-wise masking.
 
-    Args:
-        prompt_ids: [B, P] left-padded prompt token IDs.
-        attention_mask: [B, P] attention mask.
-        list_len: K items to generate.
-        temperature: sampling temperature (ignored when greedy=True).
-        greedy: if True, argmax decoding (deterministic serving); else categorical sampling (RL rollout).
-
-    Returns:
-        chosen_slots: [B, K] candidate slot indices in [0, M-1]
-        chosen_log_probs: [B, K] log pi(a_t | s, a_{<t}) under the constrained distribution
-        step_entropies: [B, K] policy entropy H(pi(. | s, a_{<t})) at each step
+    Projects ONLY the final token hidden state through `lm_head` at each step to avoid OOM on prefill.
     """
     model = bundle.model
     was_training = model.training
@@ -282,6 +354,7 @@ def constrained_rollout(
     device = prompt_ids.device
     cand_ids_t = torch.tensor(bundle.cand_token_ids, dtype=torch.long, device=device)
     num_cands = len(bundle.cand_token_ids)
+    backbone, lm_head = _get_backbone_and_head(model)
 
     picked_mask = torch.zeros((bsz, num_cands), dtype=torch.bool, device=device)
     chosen_slots = torch.zeros((bsz, list_len), dtype=torch.long, device=device)
@@ -290,18 +363,20 @@ def constrained_rollout(
 
     cur_ids = prompt_ids
     cur_mask = attention_mask
-    past_key_values = None
+    cache = None
 
     for step in range(list_len):
-        outputs = model(
-            input_ids=cur_ids,
-            attention_mask=cur_mask,
-            past_key_values=past_key_values,
-            use_cache=True,
-        )
-        past_key_values = outputs.past_key_values
-        # Logits over the M candidate index tokens: [B, M]
-        cand_logits = outputs.logits[:, -1, :].index_select(dim=-1, index=cand_ids_t).float()
+        if backbone is not None and lm_head is not None:
+            hidden, cache = _backbone_forward(
+                backbone, input_ids=cur_ids, attention_mask=cur_mask, cache=cache, use_cache=True
+            )
+            last_logits = lm_head(hidden[:, -1, :])  # [B, V] — zero prefill logits blowup!
+        else:
+            outputs = model(input_ids=cur_ids, attention_mask=cur_mask, past_key_values=cache, use_cache=True)
+            cache = outputs.past_key_values
+            last_logits = outputs.logits[:, -1, :]
+
+        cand_logits = last_logits.index_select(dim=-1, index=cand_ids_t).float()
         cand_logits = cand_logits.masked_fill(picked_mask, -1e9)
 
         if greedy:
@@ -314,14 +389,12 @@ def constrained_rollout(
             slots = torch.multinomial(probs, num_samples=1).squeeze(-1)
 
         probs_clean = log_probs.exp()
-        # Safe entropy (0 * log(0) = 0)
         ent = -(probs_clean * log_probs.clamp(min=-30.0)).sum(dim=-1)
 
         chosen_slots[:, step] = slots
         chosen_log_probs[:, step] = log_probs.gather(dim=-1, index=slots.unsqueeze(-1)).squeeze(-1)
         step_entropies[:, step] = ent
 
-        # Mark picked slots illegal for all subsequent steps
         picked_mask.scatter_(dim=1, index=slots.unsqueeze(-1), value=True)
 
         next_tokens = cand_ids_t[slots].unsqueeze(-1)

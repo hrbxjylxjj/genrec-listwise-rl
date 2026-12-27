@@ -9,7 +9,8 @@ rl:
   max_steps: 300
   batch_size: 4
   group_size: 8
-  grad_accum_steps: 2
+  ppo_epochs: 2
+  micro_rollout_bsz: 8
   learning_rate: 3.0e-5
   max_grad_norm: 1.0
   temperature: 0.9
@@ -18,7 +19,6 @@ rl:
   kl_coef: 0.04
   entropy_coef: 0.005
   dynamic_sampling: true
-  use_dr_grpo_norm: true
   log_every: 10
   eval_every: 50
   reward_weights:

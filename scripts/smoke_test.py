@@ -2,10 +2,10 @@
 """Zero-GPU, zero-download end-to-end CPU smoke test.
 
 Exercises EVERY component of the repo in ~15 seconds on CPU:
-1. Synthetic ranking dataset + Pointwise Teacher + MMR baseline
-2. Tiny 2-layer Qwen2 model with <CAND_00>..<CAND_11> index tokens
-3. Exp 1 (Pure NTP SFT) & Exp 2 (NTP + Set Loss + Teacher Rank-KL SFT)
-4. Exp 3a (Scalarized GRPO) & Exp 3b (Decoupled GDPO) with constrained rollouts
+1. Synthetic ranking dataset (train-only popularity/novelty) + Pointwise Teacher + MMR baseline
+2. Tiny 2-layer Qwen2 model with <CAND_00>..<CAND_11> index tokens & memory-safe K-step lm_head forward
+3. Exp 1 (Pure NTP SFT) & Exp 2 (NTP + Set Loss + Teacher Rank-KL SFT, genuine-positive masked)
+4. Exp 3a (Scalarized GRPO) & Exp 3b (Decoupled GDPO) with multi-epoch PPO & constrained rollouts
 5. Automated evaluation + shuffle-invariance + reward-hacking failure analysis report
 """
 
@@ -54,7 +54,7 @@ def main() -> None:
             seed=42,
         )
         train_and_score_teacher(data_dir)
-        baselines = evaluate_baselines(data_dir, split="test", list_len=list_len)
+        baselines = evaluate_baselines(data_dir, split="test", list_len=list_len, ks=[2, list_len])
         print(f"  Data stats: {stats}")
         print(f"  Exp 0a Teacher NDCG@{list_len}: {baselines['exp0a_pointwise_teacher'][f'ndcg@{list_len}']}")
         print(f"  Exp 0b MMR     NDCG@{list_len}: {baselines['exp0b_teacher_plus_mmr'][f'ndcg@{list_len}']} | Streak: {baselines['exp0b_teacher_plus_mmr']['streak_violation_rate']}")
@@ -63,6 +63,7 @@ def main() -> None:
             "seed": 42,
             "data": {"num_candidates": num_candidates, "list_len": list_len},
             "model": {"max_prompt_tokens": 512},
+            "eval": {"ks": [2, list_len]},
             "sft": {
                 "epochs": 1,
                 "batch_size": 4,
@@ -79,7 +80,8 @@ def main() -> None:
                 "max_steps": 3,
                 "batch_size": 2,
                 "group_size": 4,
-                "grad_accum_steps": 1,
+                "ppo_epochs": 2,
+                "micro_rollout_bsz": 4,
                 "learning_rate": 5e-4,
                 "max_grad_norm": 1.0,
                 "temperature": 1.0,
@@ -88,7 +90,6 @@ def main() -> None:
                 "kl_coef": 0.04,
                 "entropy_coef": 0.005,
                 "dynamic_sampling": True,
-                "use_dr_grpo_norm": True,
                 "log_every": 1,
                 "eval_every": 0,
                 "reward_weights": {"relevance": 0.55, "diversity": 0.30, "novelty": 0.15},
@@ -121,19 +122,21 @@ def main() -> None:
         cfg2["sft"].update({"w_ntp": 0.5, "w_set": 0.5, "w_rank_kl": 0.2})
         run_sft_training(cfg2, b_set, make_ds("train", b_set.tokenizer, True), make_ds("val", b_set.tokenizer, False), out_dir / "exp2")
 
-        print("[Smoke 3/5] Running Exp 3a (RL-GRPO) from Exp 2 checkpoint ...")
+        print("[Smoke 3/5] Running Exp 3a (RL-GRPO, ppo_epochs=2) from Exp 2 checkpoint ...")
         cfg3a = copy.deepcopy(base_cfg)
         cfg3a["rl"]["algorithm"] = "grpo"
         pol_grpo = load_genrec_checkpoint(cfg3a, out_dir / "exp2/best", device=device, trainable=True)
         ref_grpo = load_genrec_checkpoint(cfg3a, out_dir / "exp2/best", device=device, trainable=False)
-        run_rl_training(cfg3a, pol_grpo, ref_grpo, make_ds("train", pol_grpo.tokenizer, True), make_ds("val", pol_grpo.tokenizer, False), out_dir / "exp3a")
+        res_grpo = run_rl_training(cfg3a, pol_grpo, ref_grpo, make_ds("train", pol_grpo.tokenizer, True), make_ds("val", pol_grpo.tokenizer, False), out_dir / "exp3a")
+        assert "val_reward_total" in res_grpo["final_val"]
 
-        print("[Smoke 4/5] Running Exp 3b (RL-GDPO) from Exp 2 checkpoint ...")
+        print("[Smoke 4/5] Running Exp 3b (RL-GDPO, ppo_epochs=2) from Exp 2 checkpoint ...")
         cfg3b = copy.deepcopy(base_cfg)
         cfg3b["rl"]["algorithm"] = "gdpo"
         pol_gdpo = load_genrec_checkpoint(cfg3b, out_dir / "exp2/best", device=device, trainable=True)
         ref_gdpo = load_genrec_checkpoint(cfg3b, out_dir / "exp2/best", device=device, trainable=False)
-        run_rl_training(cfg3b, pol_gdpo, ref_gdpo, make_ds("train", pol_gdpo.tokenizer, True), make_ds("val", pol_gdpo.tokenizer, False), out_dir / "exp3b")
+        res_gdpo = run_rl_training(cfg3b, pol_gdpo, ref_gdpo, make_ds("train", pol_gdpo.tokenizer, True), make_ds("val", pol_gdpo.tokenizer, False), out_dir / "exp3b")
+        assert "val_reward_total" in res_gdpo["final_val"]
 
         print("[Smoke 5/5] Running Full Evaluation & Failure Analysis Report ...")
         test_ds = make_ds("test", pol_gdpo.tokenizer, False)

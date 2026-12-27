@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
 import torch
 from torch.utils.data import DataLoader
@@ -14,7 +14,11 @@ from tqdm import tqdm
 from genrec.data.dataset import RankingDataset, collate_sft_batch
 from genrec.eval.metrics import evaluate_model_on_dataset
 from genrec.model.losses import compute_sft_losses
-from genrec.model.wrapper import GenRecModelBundle, save_genrec_checkpoint
+from genrec.model.wrapper import (
+    GenRecModelBundle,
+    forward_candidate_step_logits,
+    save_genrec_checkpoint,
+)
 
 
 def _build_optimizer(model: torch.nn.Module, base_lr: float, emb_lr: float, weight_decay: float) -> torch.optim.Optimizer:
@@ -59,6 +63,8 @@ def run_sft_training(
     max_grad_norm = float(sft_cfg.get("max_grad_norm", 1.0))
     log_every = int(sft_cfg.get("log_every", 25))
     eval_every = int(sft_cfg.get("eval_every", 200))
+    list_len = int(cfg["data"]["list_len"])
+    eval_ks = cfg.get("eval", {}).get("ks", [3, list_len])
 
     loader = DataLoader(
         train_dataset,
@@ -99,14 +105,20 @@ def run_sft_training(
             teacher_scores = batch["teacher_scores"].to(bundle.device)
             num_positives = batch["num_positives"].to(bundle.device)
 
-            outputs = bundle.model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
-            loss, m = compute_sft_losses(
-                full_logits=outputs.logits,
+            cand_logits = forward_candidate_step_logits(
+                bundle=bundle,
+                input_ids=input_ids,
+                attention_mask=attention_mask,
                 prompt_len=batch["prompt_len"],
+                list_len=list_len,
+                target_slots=target_slots,
+                mask_already_picked=True,
+            )
+            loss, m = compute_sft_losses(
+                cand_logits=cand_logits,
                 target_slots=target_slots,
                 teacher_scores=teacher_scores,
                 num_positives=num_positives,
-                cand_token_ids=bundle.cand_token_ids,
                 w_ntp=float(sft_cfg.get("w_ntp", 1.0)),
                 w_set=float(sft_cfg.get("w_set", 0.0)),
                 w_rank_kl=float(sft_cfg.get("w_rank_kl", 0.0)),
@@ -135,22 +147,21 @@ def run_sft_training(
                     running_cnt = 0
 
                 if eval_every > 0 and global_step % eval_every == 0:
-                    val_metrics = evaluate_model_on_dataset(bundle, val_dataset, list_len=int(cfg["data"]["list_len"]))
+                    val_metrics = evaluate_model_on_dataset(bundle, val_dataset, list_len=list_len, ks=eval_ks)
                     val_record = {"stage": "sft_val", "step": global_step, **val_metrics}
                     with log_file.open("a", encoding="utf-8") as f:
                         f.write(json.dumps(val_record) + "\n")
-                    key_metric = val_metrics.get(f"ndcg@{cfg['data']['list_len']}", val_metrics.get("ndcg@6", 0.0))
+                    key_metric = val_metrics.get(f"ndcg@{list_len}", 0.0)
                     if key_metric > best_ndcg:
                         best_ndcg = key_metric
                         save_genrec_checkpoint(bundle, out_path / "best", extra_meta={"val_metrics": val_metrics})
                     bundle.model.train()
 
-    # Final evaluation & checkpoint save
-    final_val = evaluate_model_on_dataset(bundle, val_dataset, list_len=int(cfg["data"]["list_len"]))
+    final_val = evaluate_model_on_dataset(bundle, val_dataset, list_len=list_len, ks=eval_ks)
     with log_file.open("a", encoding="utf-8") as f:
         f.write(json.dumps({"stage": "sft_val_final", "step": global_step, **final_val}) + "\n")
 
-    key_metric = final_val.get(f"ndcg@{cfg['data']['list_len']}", final_val.get("ndcg@6", 0.0))
+    key_metric = final_val.get(f"ndcg@{list_len}", 0.0)
     if key_metric >= best_ndcg or not (out_path / "best").exists():
         best_ndcg = key_metric
         save_genrec_checkpoint(bundle, out_path / "best", extra_meta={"val_metrics": final_val})

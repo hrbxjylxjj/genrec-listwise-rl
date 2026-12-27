@@ -7,9 +7,10 @@ output_dir: "outputs/exp3a_rl_grpo"
 rl:
   algorithm: "grpo"                # Scalarized reward -> single group Z-score
   max_steps: 300
-  batch_size: 4                    # Requests per step (total rollouts = batch_size * group_size)
+  batch_size: 4                    # Requests per step (total rollouts = batch_size * group_size = 32)
   group_size: 8                    # Rollouts G per request
-  grad_accum_steps: 2
+  ppo_epochs: 2                    # Multi-epoch PPO updates so Clip-Higher genuinely activates
+  micro_rollout_bsz: 8             # Chunk size for rollout & backward (keeps 24GB 4090 VRAM low)
   learning_rate: 3.0e-5
   max_grad_norm: 1.0
   temperature: 0.9
@@ -18,7 +19,6 @@ rl:
   kl_coef: 0.04                    # KL penalty against frozen SFT reference policy
   entropy_coef: 0.005              # Anti-entropy-collapse bonus
   dynamic_sampling: true           # Skip zero-variance groups (DAPO dynamic sampling)
-  use_dr_grpo_norm: true           # Fixed denominator K (avoids length bias)
   log_every: 10
   eval_every: 50
   # Multi-objective reward weights

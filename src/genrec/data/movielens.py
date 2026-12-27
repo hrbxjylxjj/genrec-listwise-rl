@@ -1,10 +1,9 @@
 """MovieLens-1M downloader/parser + deterministic synthetic dataset generator.
 
-Creates chronological user ranking sessions where each sample contains:
-- User history: last `max_history` interactions with ratings & genres
-- Candidate pool of size M: K positive future items + (M - K) sampled negatives
-  (hard negatives from overlapping genres + popularity negatives + random negatives)
-- Per-item metadata: genres, primary_genre, popularity, novelty_score (inverse log-pop)
+Creates chronological user ranking sessions with STRICT temporal isolation:
+- User history, val window, and test window are split chronologically FIRST;
+- Global item popularity, long-tail novelty, and negative-sampling probabilities are computed
+  STRICTLY from training-period interactions (zero val/test temporal leakage!).
 """
 
 from __future__ import annotations
@@ -91,7 +90,6 @@ def _generate_synthetic_catalog_and_events(
     """Generate a realistic synthetic MovieLens-like catalog with head/tail popularity skew."""
     rng = np.random.default_rng(seed)
     items: Dict[int, Dict[str, Any]] = {}
-    # Power-law item popularity (20% head blockbusters, 80% long-tail niche)
     item_pop = rng.pareto(1.4, size=num_items) + 0.1
     item_pop = item_pop / item_pop.sum()
 
@@ -111,7 +109,6 @@ def _generate_synthetic_catalog_and_events(
     all_mids = np.arange(1, num_items + 1)
     for uid in range(1, num_users + 1):
         fav_genres = set(rng.choice(SYNTHETIC_GENRES, size=2, replace=False).tolist())
-        # Bias user sampling toward preferred genres + popularity
         weights = np.array(
             [
                 item_pop[m - 1] * (4.0 if items[m]["primary_genre"] in fav_genres else 0.7)
@@ -126,7 +123,11 @@ def _generate_synthetic_catalog_and_events(
         for idx, mid in enumerate(chosen):
             mid_int = int(mid)
             is_fav = items[mid_int]["primary_genre"] in fav_genres
-            rating = float(rng.choice([4.0, 5.0], p=[0.45, 0.55])) if is_fav else float(rng.choice([2.0, 3.0, 4.0], p=[0.35, 0.45, 0.20]))
+            rating = (
+                float(rng.choice([4.0, 5.0], p=[0.45, 0.55]))
+                if is_fav
+                else float(rng.choice([2.0, 3.0, 4.0], p=[0.35, 0.45, 0.20]))
+            )
             events.append((mid_int, rating, 1_000_000 + idx * 100))
         user_events[uid] = events
 
@@ -146,7 +147,7 @@ def build_ranking_samples(
     max_test_samples: Optional[int] = 1000,
     seed: int = 42,
 ) -> Dict[str, Any]:
-    """Build chronological train/val/test candidate-pool ranking sessions and save to disk."""
+    """Build chronological train/val/test candidate-pool ranking sessions with zero temporal leakage."""
     rng = np.random.default_rng(seed)
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
@@ -159,29 +160,46 @@ def build_ranking_samples(
     else:
         raise ValueError(f"Unsupported dataset: {dataset}")
 
-    # Compute item popularity & normalized novelty score in [0, 1]
-    pop_counter: Counter[int] = Counter()
-    for events in user_events.values():
-        for mid, _, _ in events:
-            pop_counter[mid] += 1
+    # Step 1: Chronologically partition per-user events BEFORE computing any item statistics.
+    # - Last `window` (= list_len + 4) events -> test window
+    # - Preceding `window` events -> val window
+    # - Everything strictly before val & test -> train-only interactions (used for popularity/novelty)
+    window = list_len + 4
+    uids = sorted(user_events.keys())
+    rng.shuffle(uids)
 
-    max_log_pop = math.log1p(max(pop_counter.values()) if pop_counter else 1)
+    train_pop_counter: Counter[int] = Counter()
+    eligible_uids: List[int] = []
+    for uid in uids:
+        events = user_events[uid]
+        if len(events) < max(min_user_interactions, max_history + window):
+            continue
+        eligible_uids.append(uid)
+        train_cutoff = max(0, len(events) - 2 * window) if len(events) >= max_history + 2 * window else len(events) - window
+        for mid, _, _ in events[:train_cutoff]:
+            train_pop_counter[mid] += 1
+
+    # Step 2: Compute item popularity & long-tail novelty strictly from training-period counts
+    max_log_pop = math.log1p(max(train_pop_counter.values()) if train_pop_counter else 1)
     genre_to_items: Dict[str, List[int]] = defaultdict(list)
     for mid, meta in items.items():
-        cnt = pop_counter.get(mid, 0)
-        # Higher novelty for long-tail items (sparse head-vs-tail contrast)
+        cnt = train_pop_counter.get(mid, 0)
         raw_nov = 1.0 - (math.log1p(cnt) / max(max_log_pop, 1e-6))
         meta["popularity"] = int(cnt)
-        # Make novelty intentionally long-tail concentrated (top 25% rarest items carry real bonus)
+        # Concentrate novelty on the rarest long-tail items to mirror sparse industrial objectives
         meta["novelty"] = round(float(max(0.0, (raw_nov - 0.55) / 0.45)), 4)
         genre_to_items[meta["primary_genre"]].append(mid)
 
     all_item_ids = list(items.keys())
-    pop_probs = np.array([pop_counter.get(m, 1) ** 0.75 for m in all_item_ids], dtype=np.float64)
+    pop_probs = np.array([(train_pop_counter.get(m, 0) + 1) ** 0.75 for m in all_item_ids], dtype=np.float64)
     pop_probs /= pop_probs.sum()
 
-    def make_sample(uid: int, history: List[Tuple[int, float, int]], future_window: List[Tuple[int, float, int]], seen_set: set[int]) -> Optional[Dict[str, Any]]:
-        # Select positive items (rating >= 4.0) from future_window, sorted by rating desc then chronological
+    def make_sample(
+        uid: int,
+        history: List[Tuple[int, float, int]],
+        future_window: List[Tuple[int, float, int]],
+        seen_set: set[int],
+    ) -> Optional[Dict[str, Any]]:
         positives = [ev for ev in future_window if ev[1] >= 4.0]
         if len(positives) < 2:
             return None
@@ -190,7 +208,6 @@ def build_ranking_samples(
         pos_ids = [ev[0] for ev in pos_selected]
         pos_ratings = {ev[0]: ev[1] for ev in pos_selected}
 
-        # Negative sampling: mix of same-genre hard negatives (50%) + popularity-weighted negatives (50%)
         exclude = seen_set.union(pos_ids)
         need_neg = num_candidates - len(pos_ids)
         neg_ids: List[int] = []
@@ -219,7 +236,8 @@ def build_ranking_samples(
         candidates = pos_ids + neg_ids
         rng.shuffle(candidates)
 
-        # Target ordered list of length `list_len`: positives first (by rating), padded with top negatives if < list_len
+        # Target slots of length `list_len`: true positives first (sorted by rating desc).
+        # Tail slots (t >= num_positives) are padded ONLY for fixed tensor shape and are masked out of SFT NTP/Set loss.
         ordered_targets = list(pos_ids)
         if len(ordered_targets) < list_len:
             for nid in neg_ids:
@@ -243,31 +261,21 @@ def build_ranking_samples(
             "num_positives": len(pos_ids),
         }
 
-    # Split per user chronologically:
-    # - Last `list_len + 2` events -> test window
-    # - Preceding `list_len + 2` events -> val window
-    # - Earlier sliding windows -> train samples
     train_samples: List[Dict[str, Any]] = []
     val_samples: List[Dict[str, Any]] = []
     test_samples: List[Dict[str, Any]] = []
 
-    window = list_len + 4
-    uids = sorted(user_events.keys())
-    rng.shuffle(uids)
-
-    for uid in uids:
+    for uid in eligible_uids:
         events = user_events[uid]
-        if len(events) < max(min_user_interactions, max_history + window):
-            continue
 
-        # Test sample (strictly future)
+        # Test sample (strictly last `window` events)
         test_hist = events[:-window]
         test_fut = events[-window:]
         s_test = make_sample(uid, test_hist, test_fut, {m for m, _, _ in test_hist})
         if s_test is not None:
             test_samples.append(s_test)
 
-        # Val sample
+        # Val sample (preceding `window` events) + Train sliding windows
         if len(events) >= max_history + 2 * window:
             val_hist = events[: -2 * window]
             val_fut = events[-2 * window : -window]
@@ -275,7 +283,6 @@ def build_ranking_samples(
             if s_val is not None:
                 val_samples.append(s_val)
 
-            # Train samples (up to 3 non-overlapping chronological windows per user)
             train_end = len(events) - 2 * window
             cursor = train_end
             per_user_cnt = 0
@@ -299,7 +306,6 @@ def build_ranking_samples(
     if max_test_samples is not None:
         test_samples = test_samples[:max_test_samples]
 
-    # Save artifacts
     (out_path / "items.json").write_text(json.dumps({str(k): v for k, v in items.items()}, ensure_ascii=False), encoding="utf-8")
     for split_name, split_data in [("train", train_samples), ("val", val_samples), ("test", test_samples)]:
         with (out_path / f"{split_name}.jsonl").open("w", encoding="utf-8") as f:
@@ -314,6 +320,7 @@ def build_ranking_samples(
         "test": len(test_samples),
         "num_candidates": num_candidates,
         "list_len": list_len,
+        "popularity_source": "train_period_only",
     }
     (out_path / "stats.json").write_text(json.dumps(stats, indent=2), encoding="utf-8")
     return stats

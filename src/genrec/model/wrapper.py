@@ -1,10 +1,19 @@
-"""LLM + LoRA + Single Candidate-Index Token Expansion + Memory-Safe Candidate Forward & Constrained Decoding.
+"""LLM + LoRA + 单 Token 候选索引扩展 + 省显存前向 + 约束解码（Constrained Decoding）。
 
-Key memory optimization (critical for 24GB RTX 4090):
-- Instead of projecting the full `[B, P + K, H]` sequence through the 152k-vocab `lm_head`
-  (which would allocate ~17.5 GB just for logits at B*G=32, P=900!), we extract ONLY the
-  `K` decision-step hidden states `[B, K, H]` (or `[B, 1, H]` during decoding) BEFORE applying
-  `lm_head`, cutting logits memory by >100x while keeping gradients 100% exact.
+【核心架构直觉（为什么这样设计？）】
+1. 为什么给词表扩充 M 个独立 Token（<CAND_00> .. <CAND_29>）？
+   - 如果直接让 LLM 输出电影标题文本，既慢又容易编造候选池里不存在的片名（幻觉）；
+   - 给每个候选槽位分配 1 个专属 Token 后，生成 6 条推荐只需要解码 6 个 Token！
+     而且可以精确取出这 M=30 个候选的打分向量，无缝衔接 Set Loss、Rank-KL 和 Listwise RL。
+2. 为什么前向要先切出最后 K 个位置的隐藏态再乘 lm_head？（24GB 4090 防 OOM 关键！）
+   - Qwen 词表大小 V ≈ 152,000。如果直接跑 model(full_ids)，会对整段 ~900 长度的 Prompt 也算全词表 Logits，
+     RL 批次 32 × 900 × 152,000 × 4B ≈ 17.5 GB，单张 Logits 就把 24GB 显存打爆！
+   - 实际上我们只需要最后 K=6 个决策位置的 Logits。先过 Transformer 骨干拿到 hidden_state，
+     只切出 [B, 6, H] 再乘 lm_head，显存瞬间缩小 150 倍（<120 MB），且梯度 100% 数学等价！
+3. 什么是约束解码（Constrained Decoding）？
+   - 解码第 t 步时，把前 t-1 步已经选过的候选槽位对应的 logit 强行 Mask 成 -1e9（概率变为 0），
+     保证无论是离线 RL 随机试排（greedy=False）还是线上推理吐 Top-1（greedy=True），
+     产出的列表 100% 无重复、100% 落在合法候选池内！
 """
 
 from __future__ import annotations
@@ -26,6 +35,8 @@ from genrec.data.dataset import make_candidate_tokens
 
 @dataclass
 class GenRecModelBundle:
+    """打包模型、分词器和 M 个候选槽位对应的词表 ID，方便在 SFT / RL / 评估之间传递。"""
+
     model: nn.Module
     tokenizer: Any
     cand_token_ids: List[int]
@@ -34,7 +45,7 @@ class GenRecModelBundle:
 
 
 class SimpleCharTokenizer:
-    """Zero-dependency offline tokenizer used ONLY in CPU smoke tests (no HuggingFace download)."""
+    """零下载离线字符分词器：仅用于本地 CPU 冒烟测试与单元测试（真实 4090 实验用 Qwen 原生分词器）。"""
 
     def __init__(self, num_candidates: int) -> None:
         self.pad_token = "<PAD>"
@@ -93,7 +104,7 @@ def _resolve_dtype(dtype_str: str, device: torch.device) -> torch.dtype:
 
 
 def _init_added_embeddings(model: nn.Module, old_vocab_size: int) -> None:
-    """Initialize newly added <CAND_i> input/output embeddings with mean existing vectors."""
+    """用原词表所有 Token 向量的均值来初始化新增的 <CAND_i> 向量，避免随机大噪声震荡起步。"""
     in_emb = model.get_input_embeddings()
     with torch.no_grad():
         mean_in = in_emb.weight[:old_vocab_size].mean(dim=0, keepdim=True)
@@ -107,7 +118,7 @@ def _init_added_embeddings(model: nn.Module, old_vocab_size: int) -> None:
 
 
 def _get_backbone_and_head(model: nn.Module) -> Tuple[Optional[nn.Module], Optional[nn.Module]]:
-    """Return (transformer_backbone, lm_head) preserving LoRA & ModulesToSaveWrapper if wrapped by PEFT."""
+    """取出 Transformer 骨干（保留已挂载的 LoRA 层）和输出头 lm_head（保留 modules_to_save 包装）。"""
     inner = model.get_base_model() if isinstance(model, PeftModel) else model
     backbone = getattr(inner, "model", None)
     lm_head = model.get_output_embeddings()
@@ -121,7 +132,7 @@ def _backbone_forward(
     cache: Any = None,
     use_cache: bool = False,
 ) -> Tuple[torch.Tensor, Any]:
-    """Forward through transformer backbone handling both transformers 4.x (`past_key_values`) and 5.x (`cache`)."""
+    """兼容 transformers 4.x（past_key_values）与 5.x（cache）的骨干前向封装。"""
     sig_params = inspect.signature(backbone.forward).parameters
     kwargs: Dict[str, Any] = {
         "input_ids": input_ids,
@@ -149,22 +160,30 @@ def forward_candidate_step_logits(
     target_slots: torch.Tensor,
     mask_already_picked: bool = True,
 ) -> torch.Tensor:
-    """Memory-safe forward pass returning ONLY [B, K, M] candidate logits (never materializing [B, P+K, V])."""
+    """省显存前向：只对 K 个决策步计算 lm_head，返回 [B, K, M] 候选打分张量。
+
+    位置对齐说明：
+    - 拼接后的输入序列是 [Prompt (长度 P), target_0, target_1, ..., target_{K-1}]；
+    - 自回归模型用第 `P - 1` 位的隐藏态预测第 `0` 个推荐电影 `target_0`，
+      用第 `P - 1 + t` 位的隐藏态预测第 `t` 个推荐电影 `target_t`。
+    """
     device = input_ids.device
     cand_ids_t = torch.tensor(bundle.cand_token_ids, dtype=torch.long, device=device)
     backbone, lm_head = _get_backbone_and_head(bundle.model)
 
     if backbone is not None and lm_head is not None:
         hidden, _ = _backbone_forward(backbone, input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
-        # Slice ONLY the K decision positions before multiplying by lm_head!
+        # 关键省显存步骤：先切出最后 K 个决策位的隐藏态 [B, K, H]，再乘 lm_head，绝不算整段 Prompt 的大词表 logits！
         step_hidden = hidden[:, prompt_len - 1 : prompt_len - 1 + list_len, :]  # [B, K, H]
-        step_logits = lm_head(step_hidden)  # [B, K, V] — >100x smaller than [B, P+K, V]!
+        step_logits = lm_head(step_hidden)  # [B, K, V]
     else:
         outputs = bundle.model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
         step_logits = outputs.logits[:, prompt_len - 1 : prompt_len - 1 + list_len, :]
 
+    # 从全词表 V 里只抽出 M 个候选槽位对应的打分
     cand_logits = step_logits.index_select(dim=-1, index=cand_ids_t).float()  # [B, K, M]
 
+    # 训推一致 Mask：第 t 步把前 t-1 步已经选过的槽位填成 -1e9（Softmax 后概率为 0）
     if mask_already_picked and list_len > 1:
         bsz, k_len, num_cands = cand_logits.shape
         picked_mask = torch.zeros((bsz, k_len, num_cands), dtype=torch.bool, device=device)
@@ -181,7 +200,7 @@ def load_genrec_model(
     device: torch.device,
     trainable: bool = True,
 ) -> GenRecModelBundle:
-    """Load Qwen backbone, expand vocab with <CAND_00>..<CAND_{M-1}>, and attach LoRA."""
+    """加载 Qwen 基模、扩充 M 个 <CAND_i> 特殊 Token，并挂载 LoRA（同时放开 embed_tokens/lm_head 训练）。"""
     model_cfg = cfg["model"]
     num_candidates = int(cfg["data"]["num_candidates"])
     dtype = _resolve_dtype(model_cfg.get("dtype", "bfloat16"), device)
@@ -205,6 +224,8 @@ def load_genrec_model(
         _init_added_embeddings(model, old_vocab)
 
     if model_cfg.get("use_lora", True):
+        # modules_to_save=["embed_tokens", "lm_head"] 至关重要：
+        # 因为 <CAND_00>..<CAND_29> 是新加的 Token，必须放开输入/输出词表层让它们能学出语义表征！
         lora_cfg = LoraConfig(
             r=int(model_cfg.get("lora_r", 16)),
             lora_alpha=int(model_cfg.get("lora_alpha", 32)),
@@ -237,7 +258,7 @@ def build_tiny_smoke_model(
     device: Optional[torch.device] = None,
     use_lora: bool = False,
 ) -> GenRecModelBundle:
-    """Build a tiny 2-layer Qwen2 model in RAM for fast, zero-download CPU verification."""
+    """在内存里构建 2 层微型 Qwen2（零下载、CPU 秒跑），用于冒烟测试与单测。"""
     dev = device or torch.device("cpu")
     tokenizer = SimpleCharTokenizer(num_candidates)
     qcfg = Qwen2Config(
@@ -342,9 +363,11 @@ def constrained_rollout(
     temperature: float = 1.0,
     greedy: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Generate K strictly duplicate-free candidate slots using KV cache & step-wise masking.
+    """带 KV Cache 与逐步去重 Mask 的自回归列表生成（同时服务 RL 探索采样与线上确定性推理）。
 
-    Projects ONLY the final token hidden state through `lm_head` at each step to avoid OOM on prefill.
+    核心区别：
+    - greedy=False（离线 RL Rollout 探索）：按温度缩放后的合法概率随机抽样，让模型试探不同排法；
+    - greedy=True （验证/测试/线上推理）：每步直接 argmax 选概率最大的合法候选，确定性吐出 Top-1 列表。
     """
     model = bundle.model
     was_training = model.training
@@ -356,6 +379,7 @@ def constrained_rollout(
     num_cands = len(bundle.cand_token_ids)
     backbone, lm_head = _get_backbone_and_head(model)
 
+    # picked_mask[b, m] = True 表示第 b 条样本里，第 m 个候选已经在前面坑位选过了
     picked_mask = torch.zeros((bsz, num_cands), dtype=torch.bool, device=device)
     chosen_slots = torch.zeros((bsz, list_len), dtype=torch.long, device=device)
     chosen_log_probs = torch.zeros((bsz, list_len), dtype=torch.float32, device=device)
@@ -366,16 +390,19 @@ def constrained_rollout(
     cache = None
 
     for step in range(list_len):
+        # 第 0 步吃进完整 Prompt 做 Prefill 并缓存 KV；第 1..K-1 步每次只喂刚选出的 1 个新 Token，极快！
         if backbone is not None and lm_head is not None:
             hidden, cache = _backbone_forward(
                 backbone, input_ids=cur_ids, attention_mask=cur_mask, cache=cache, use_cache=True
             )
-            last_logits = lm_head(hidden[:, -1, :])  # [B, V] — zero prefill logits blowup!
+            # 只对最后一个 Token 乘 lm_head，避免 Prefill 阶段显存爆炸
+            last_logits = lm_head(hidden[:, -1, :])  # [B, V]
         else:
             outputs = model(input_ids=cur_ids, attention_mask=cur_mask, past_key_values=cache, use_cache=True)
             cache = outputs.past_key_values
             last_logits = outputs.logits[:, -1, :]
 
+        # 只取 M 个候选槽位的分数，并将已选过的候选 Mask 成 -1e9（杜绝重复推荐）
         cand_logits = last_logits.index_select(dim=-1, index=cand_ids_t).float()
         cand_logits = cand_logits.masked_fill(picked_mask, -1e9)
 
@@ -395,8 +422,10 @@ def constrained_rollout(
         chosen_log_probs[:, step] = log_probs.gather(dim=-1, index=slots.unsqueeze(-1)).squeeze(-1)
         step_entropies[:, step] = ent
 
+        # 把本步选出的槽位加入屏蔽集合，后续坑位禁止再选
         picked_mask.scatter_(dim=1, index=slots.unsqueeze(-1), value=True)
 
+        # 把刚选出的 <CAND_i> 喂作下一步输入，让模型感知“前面坑位已经排了谁”（实现 Listwise 上下文决策）
         next_tokens = cand_ids_t[slots].unsqueeze(-1)
         cur_ids = next_tokens
         cur_mask = torch.cat([cur_mask, torch.ones((bsz, 1), dtype=cur_mask.dtype, device=device)], dim=1)

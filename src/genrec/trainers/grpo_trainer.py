@@ -1,15 +1,19 @@
-"""Stage 2 Multi-Objective Listwise RL Trainer (GRPO vs Decoupled GDPO).
+"""Stage 2 多目标 Listwise 强化学习训练器（支持标准 GRPO 与解耦 GDPO 对比）。
 
-Pipeline per step:
-1. Sample B requests, repeat each prompt G times -> [B*G, P].
-2. Constrained stochastic rollout (duplicate-free, temperature T, chunked by `micro_rollout_bsz` to stay
-   well within 24GB VRAM) -> chosen_slots [B*G, K], old_log_probs [B*G, K].
-3. Score every rollout with ListwiseRewardEngine -> {relevance, diversity, novelty} of shape [B, G].
-4. Compute group advantages via `grpo` (scalarized) or `gdpo` (per-objective normalized) + DAPO dynamic sampling.
-5. Precompute frozen SFT reference log-probs once (no grad, chunked).
-6. Run `ppo_epochs` (default 2) inner gradient updates over the collected rollouts so asymmetric
-   PPO Clip-Higher [1 - clip_low, 1 + clip_high] genuinely activates on inner epochs >= 2!
-7. Select best checkpoint using exact `ListwiseRewardEngine` score on validation split (100% train/val aligned).
+【零 RL 基础：把整个训练循环翻译成你熟悉的“推荐混排语言”】
+- policy_bundle（策略模型 Actor）= 正在被训练的“神经网络生成器”，吃进用户历史+30个候选，吐出有序 Top-6 列表。
+- ref_bundle（参考模型 Ref）     = 冻结参数不动、刚做完 SFT 的老模型，用来计算 KL 散度当“拴狗绳”，防 RL 学歪。
+- reward_engine（奖励裁判）      = 看完整条 Top-6 列表后，从“相关性、打散多样性、长尾新颖度”三个维度打分。
+
+每 1 个训练 Step 做的 6 件事：
+1. 取 B=4 个用户请求，每个请求复制 G=8 份 -> 凑成 32 条输入；
+2. 【Rollout 试排】用当前策略按温度 T=0.9 随机试排出 8 种不同且无重复的列表，并记下当初每步的概率 old_log_probs；
+3. 【裁判打分】用 ListwiseRewardEngine 给这 32 条列表逐一打出 (相关性, 多样性, 新颖度) 三个分；
+4. 【算相对优势】在每个用户的 8 条列表内部做标准化（GRPO 或 GDPO），挑出好排法（A>0）和差排法（A<0）；
+5. 【算参考概率】让冻结的 SFT 老模型也对这批列表算一次概率 ref_log_probs（用于后续算 KL 防跑偏）；
+6. 【多轮 PPO 更新】用这同一批试排结果跑 ppo_epochs=2 轮梯度更新：
+   - 第 1 轮：新旧模型一样（ratio = 1.0），按优势方向迈出第一步；
+   - 第 2 轮：模型已经变了（ratio != 1.0），如果某步概率拉得太猛超过 [0.8, 1.28]，Clip-Higher 自动刹车！
 """
 
 from __future__ import annotations
@@ -36,6 +40,7 @@ from genrec.rl.rewards import ListwiseRewardEngine
 
 
 def _pad_prompts(prompts: List[List[int]], pad_token_id: int, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
+    """对不同长度的 Prompt 做左填充（Left Padding），保证所有样本的最后一个有效 Token 对齐在最右侧。"""
     max_p = max(len(p) for p in prompts)
     ids, masks = [], []
     for p in prompts:
@@ -52,10 +57,14 @@ def _compute_sequence_log_probs(
     chosen_slots: torch.Tensor,
     temperature: float,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Memory-safe forward pass returning constrained log_probs [N, K] & entropies [N, K]."""
+    """给定已经采样好的列表 chosen_slots，一次前向算出模型在每一步的对数概率 [N, K] 和熵 [N, K]。
+
+    注意：这里必须除以与采样时完全相同的 `temperature`，且施加完全相同的“已选 Mask”，
+    才能保证第 1 轮 PPO 更新前 `new_log_probs == old_log_probs`（即重要性采样比 ratio 精确等于 1.0）！
+    """
     device = prompt_ids.device
     cand_ids_t = torch.tensor(bundle.cand_token_ids, dtype=torch.long, device=device)
-    chosen_token_ids = cand_ids_t[chosen_slots]  # [N, K]
+    chosen_token_ids = cand_ids_t[chosen_slots]  # 把槽位下标 0..M-1 转成词表里的 <CAND_i> token ID
     list_len = chosen_slots.size(1)
     prompt_len = prompt_ids.size(1)
 
@@ -65,6 +74,7 @@ def _compute_sequence_log_probs(
         dim=1,
     )
 
+    # 省显存前向：只对最后 K 个决策位乘 lm_head，避免 24GB 4090 OOM
     cand_logits = forward_candidate_step_logits(
         bundle=bundle,
         input_ids=full_ids,
@@ -79,7 +89,9 @@ def _compute_sequence_log_probs(
     log_probs_all = F.log_softmax(scaled, dim=-1)
     probs_all = log_probs_all.exp()
 
+    # 取出实际被选中的那个候选槽位对应的对数概率 log pi(a_t | s, a_{<t})
     chosen_lp = log_probs_all.gather(dim=-1, index=chosen_slots.unsqueeze(-1)).squeeze(-1)  # [N, K]
+    # 信息熵 H = -sum p * log(p)，用来监控策略是否过早塌缩成死板的确定性输出
     step_ent = -(probs_all * log_probs_all.clamp(min=-30.0)).sum(dim=-1)  # [N, K]
     return chosen_lp, step_ent
 
@@ -93,6 +105,7 @@ def _chunked_rollout(
     temperature: float,
     chunk_size: int,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    """按 chunk_size 分批执行 Rollout 采样（例如 32 条拆成 4 次 × 8 条），控制峰值显存。"""
     all_slots, all_lps = [], []
     n = rep_ids.size(0)
     for s in range(0, n, chunk_size):
@@ -118,6 +131,7 @@ def _chunked_ref_log_probs(
     temperature: float,
     chunk_size: int,
 ) -> torch.Tensor:
+    """分批计算冻结 SFT 参考模型的对数概率（不需要梯度，仅作 KL 散度基线）。"""
     all_ref = []
     n = rep_ids.size(0)
     for s in range(0, n, chunk_size):
@@ -165,9 +179,11 @@ def run_rl_training(
         streak_penalty=float(rl_cfg.get("streak_penalty", 0.25)),
     )
 
+    # RL 微调学习率通常比 SFT 小一个数量级（如 3e-5 vs 2e-4），避免把 SFT 学好的能力一次冲毁
     trainable_params = [p for p in policy_bundle.model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable_params, lr=float(rl_cfg.get("learning_rate", 3e-5)), weight_decay=0.01)
 
+    # 彻底冻结参考模型（SFT 初始权重），只做推理算 KL 锚点
     ref_bundle.model.eval()
     for p in ref_bundle.model.parameters():
         p.requires_grad_(False)
@@ -186,10 +202,11 @@ def run_rl_training(
             pad_token_id=policy_bundle.tokenizer.pad_token_id,
             device=policy_bundle.device,
         )
+        # 每个用户请求重复 G 次（如 4 个用户 × 每人试排 8 条 = 32 条并行采样）
         rep_ids = prompt_ids.repeat_interleave(group_size, dim=0)
         rep_mask = prompt_mask.repeat_interleave(group_size, dim=0)
 
-        # 1. Collect rollouts under behavior policy pi_old
+        # === 第 1 步：Rollout 采样（旧策略 pi_old 试排 G 条无重复列表）===
         chosen_slots, old_log_probs = _chunked_rollout(
             bundle=policy_bundle,
             rep_ids=rep_ids,
@@ -199,7 +216,7 @@ def run_rl_training(
             chunk_size=micro_rollout_bsz,
         )
 
-        # 2. Score every rollout with multi-objective listwise reward engine
+        # === 第 2 步：多目标 Listwise 裁判打分 ===
         r_rel = torch.zeros((batch_size, group_size), dtype=torch.float32, device=policy_bundle.device)
         r_div = torch.zeros((batch_size, group_size), dtype=torch.float32, device=policy_bundle.device)
         r_nov = torch.zeros((batch_size, group_size), dtype=torch.float32, device=policy_bundle.device)
@@ -214,6 +231,7 @@ def run_rl_training(
                 r_nov[b_idx, g_idx] = rb.novelty
                 streaks.append(1.0 if rb.streak_count > 0 else 0.0)
 
+        # === 第 3 步：计算组内相对优势（GRPO vs GDPO）+ 过滤零方差无效组 ===
         advantages, active_mask = compute_group_advantages(
             reward_dict={"relevance": r_rel, "diversity": r_div, "novelty": r_nov},
             weights=reward_weights,
@@ -222,7 +240,7 @@ def run_rl_training(
         )
         active_frac = float(active_mask.mean().item())
 
-        # Keep only rollouts belonging to active (non-zero-variance) groups
+        # 只保留有效请求组对应的 Rollout 参与反传，跳过全一样无区分度的样本
         flat_active = active_mask.repeat_interleave(group_size) > 0.5
         step_metrics: Dict[str, float] = {
             "rl_loss": 0.0,
@@ -239,19 +257,22 @@ def run_rl_training(
             act_old_lp = old_log_probs[flat_active].detach()
             act_adv = advantages.reshape(-1)[flat_active].detach()
 
-            # 3. Compute frozen SFT reference log-probs once per step
+            # === 第 4 步：算一次冻结 SFT 老模型的对数概率（供下面多轮 PPO 复用算 KL）===
             act_ref_lp = _chunked_ref_log_probs(
                 ref_bundle, act_ids, act_mask, act_slots, temperature=temperature, chunk_size=micro_rollout_bsz
             )
 
-            # 4. Multi-epoch PPO inner updates (makes Asymmetric Clip-Higher genuinely active!)
+            # === 第 5 步：多轮 PPO 内部更新（ppo_epochs=2）===
+            # 为什么循环 ppo_epochs 次？
+            # - 如果只跑 1 次，new_lp == old_lp，ratio 恒为 1.0，PPO 的 Clip-Higher 根本不会触发；
+            # - 跑 2 次后，第 2 次计算出的 new_lp 已经反映了第 1 次参数更新，ratio 偏离 1.0，裁剪机制正式起效！
             n_act = act_ids.size(0)
-            num_chunks = (n_act + micro_rollout_bsz - 1) // micro_rollout_bsz
             total_inner_chunks = 0
 
             policy_bundle.model.train()
             for _ppo_ep in range(max(1, ppo_epochs)):
                 optimizer.zero_grad()
+                # 按 micro_rollout_bsz 分块做梯度累积：数学上完全等价于一整批反传，但峰值显存降为 1/4！
                 for c_start in range(0, n_act, micro_rollout_bsz):
                     c_end = min(c_start + micro_rollout_bsz, n_act)
                     chunk_weight = float(c_end - c_start) / float(n_act)
@@ -311,6 +332,7 @@ def run_rl_training(
                 clip=f"{avg_log['clip_frac']:.2f}",
             )
 
+        # === 第 6 步：验证集评估（直接复用同一个 reward_engine 挑最优模型，保证训练与验证口径 100% 一致）===
         if eval_every > 0 and step % eval_every == 0:
             val_metrics = evaluate_model_on_dataset(
                 policy_bundle, val_dataset, list_len=list_len, ks=eval_ks, reward_engine=reward_engine

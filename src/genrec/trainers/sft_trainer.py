@@ -1,4 +1,10 @@
-"""Stage 1 SFT Trainer supporting NTP, Order-Agnostic Set Loss, and Teacher Rank-KL."""
+"""Stage 1 监督微调（SFT）训练器：支持纯 NTP 与「NTP + Set Loss + Teacher Rank-KL」对比。
+
+【SFT 和后面 Stage 2（RL）是什么关系？】
+- 如果直接从没学过排序的 Qwen 底座开 RL，模型随机乱排的 8 条列表全是垃圾，RL 根本探索不出正向信号；
+- Stage 1 SFT 相当于先让模型“模仿历史高分正样本 + 学习精排老师的全候选池打分排序”，
+  快速具备不错的相关性底盘，再把最优 SFT Checkpoint 交给 Stage 2 RL 去优化 Listwise 多样性与长尾新颖度！
+"""
 
 from __future__ import annotations
 
@@ -22,6 +28,7 @@ from genrec.model.wrapper import (
 
 
 def _build_optimizer(model: torch.nn.Module, base_lr: float, emb_lr: float, weight_decay: float) -> torch.optim.Optimizer:
+    """差异化学习率：给新扩充的 <CAND_i> 词表嵌入层（embed_tokens/lm_head）设更高学习率，收敛更快。"""
     emb_params, other_params = [], []
     for name, p in model.named_parameters():
         if not p.requires_grad:
@@ -39,6 +46,7 @@ def _build_optimizer(model: torch.nn.Module, base_lr: float, emb_lr: float, weig
 
 
 def _cosine_lr_multiplier(step: int, warmup_steps: int, total_steps: int) -> float:
+    """线性 Warmup + 余弦退火学习率调度（最低衰减到初始 LR 的 10%）。"""
     if step < warmup_steps:
         return float(step + 1) / float(max(1, warmup_steps))
     progress = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
@@ -105,6 +113,7 @@ def run_sft_training(
             teacher_scores = batch["teacher_scores"].to(bundle.device)
             num_positives = batch["num_positives"].to(bundle.device)
 
+            # 省显存前向：只算 K 个决策位置对 M 个候选槽位的打分 [B, K, M]
             cand_logits = forward_candidate_step_logits(
                 bundle=bundle,
                 input_ids=input_ids,
@@ -114,6 +123,7 @@ def run_sft_training(
                 target_slots=target_slots,
                 mask_already_picked=True,
             )
+            # Exp 1 纯 NTP 时 w_set=0, w_rank_kl=0；Exp 2 开启三元联合优化
             loss, m = compute_sft_losses(
                 cand_logits=cand_logits,
                 target_slots=target_slots,
@@ -125,6 +135,7 @@ def run_sft_training(
                 kl_temperature=float(sft_cfg.get("kl_temperature", 1.0)),
             )
 
+            # 梯度累积：小 Batch 攒够 grad_accum 次再更新一次参数，等效大 Batch 更稳
             (loss / grad_accum).backward()
             for k in running:
                 running[k] += m[k]

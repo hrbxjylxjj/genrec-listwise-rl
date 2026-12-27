@@ -62,10 +62,12 @@ def format_ranking_prompt(
         pop = int(meta.get("popularity", 0))
         pop_tag = "niche" if nov >= 0.45 else ("high" if pop >= 300 else "mid")
         if teacher_scores is not None:
-            feat_str = f"(score:{float(teacher_scores[slot_idx]):.2f}, pop:{pop_tag})"
+            feat_str = f"score={float(teacher_scores[slot_idx]):.2f} pop={pop_tag}"
         else:
-            feat_str = f"(pop:{pop_tag})"
-        cand_lines.append(f"[{cand_tokens[slot_idx]}] {meta['title']} [{g_str}] {feat_str}")
+            feat_str = f"pop={pop_tag}"
+        # Causal Letter-Last (1-Hop): place the slot letter AFTER title/genre/score/pop
+        # so causal attention lets the letter token directly encode its own movie features.
+        cand_lines.append(f"- {meta['title']} [{g_str}] {feat_str} => {cand_tokens[slot_idx]}")
 
     return (
         "Task: Rank the best ordered list of "

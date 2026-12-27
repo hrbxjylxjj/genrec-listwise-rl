@@ -11,12 +11,12 @@ rl:
   group_size: 8
   ppo_epochs: 2
   micro_rollout_bsz: 8
-  learning_rate: 3.0e-5
+  learning_rate: 5.0e-5
   max_grad_norm: 1.0
   temperature: 0.9
   clip_low: 0.2
   clip_high: 0.28
-  kl_coef: 0.04
+  kl_coef: 0.02
   entropy_coef: 0.005
   dynamic_sampling: true
   log_every: 10

@@ -1,6 +1,7 @@
 """Prompt formatter & PyTorch Dataset for Candidate-Index Generative Reranking.
 
-Each candidate slot j in [0, M-1] is bound to a single custom vocabulary token `<CAND_00>..<CAND_{M-1}>`.
+Each candidate slot j in [0, M-1] is bound to a native pretrained single-character token (`A..Z`, `a..z`, `0..9`).
+Using native pretrained tokens avoids embedding symmetry collapse and preserves full pretrained orthogonality.
 Shuffling candidates during training breaks position bias and forces semantic + preference attention.
 """
 
@@ -14,9 +15,28 @@ from typing import Any, Dict, List, Optional
 import torch
 from torch.utils.data import Dataset
 
+SLOT_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
 
 def make_candidate_tokens(num_candidates: int) -> List[str]:
-    return [f"<CAND_{i:02d}>" for i in range(num_candidates)]
+    if num_candidates > len(SLOT_ALPHABET):
+        raise ValueError(f"num_candidates={num_candidates} exceeds SLOT_ALPHABET size {len(SLOT_ALPHABET)}")
+    return [SLOT_ALPHABET[i] for i in range(num_candidates)]
+
+
+def resolve_candidate_token_ids(tokenizer: Any, cand_tokens: List[str]) -> List[int]:
+    """Resolve each native single-character slot token to its unique vocab ID."""
+    ids: List[int] = []
+    for tok in cand_tokens:
+        enc = tokenizer.encode(tok, add_special_tokens=False)
+        if len(enc) == 1:
+            tid = int(enc[0])
+        else:
+            tid = int(tokenizer.convert_tokens_to_ids(tok))
+        ids.append(tid)
+    if len(set(ids)) != len(ids):
+        raise ValueError(f"Candidate token IDs are not unique: {list(zip(cand_tokens, ids))}")
+    return ids
 
 
 def format_ranking_prompt(
@@ -37,7 +57,7 @@ def format_ranking_prompt(
         meta = items[int(cid)]
         g_str = "/".join(meta["genres"][:2])
         tail_tag = " [niche]" if meta["novelty"] >= 0.45 else ""
-        cand_lines.append(f"{cand_tokens[slot_idx]} {meta['title']} [{g_str}]{tail_tag}")
+        cand_lines.append(f"[{cand_tokens[slot_idx]}] {meta['title']} [{g_str}]{tail_tag}")
 
     return (
         "Task: Rank the best ordered list of "
@@ -46,7 +66,7 @@ def format_ranking_prompt(
         + "\n".join(hist_lines)
         + "\nCandidate Movies:\n"
         + "\n".join(cand_lines)
-        + "\nRecommended Top List:"
+        + f"\nRecommended Top {list_len} Candidate Letters:\n"
     )
 
 
@@ -77,7 +97,7 @@ class RankingDataset(Dataset):
         self.max_prompt_tokens = max_prompt_tokens
         self.shuffle_candidates = shuffle_candidates
         self.cand_tokens = make_candidate_tokens(num_candidates)
-        self.cand_token_ids = [tokenizer.convert_tokens_to_ids(tok) for tok in self.cand_tokens]
+        self.cand_token_ids = resolve_candidate_token_ids(tokenizer, self.cand_tokens)
         self.rng = random.Random(seed)
 
     def __len__(self) -> int:

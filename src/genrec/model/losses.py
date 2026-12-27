@@ -74,9 +74,17 @@ def compute_sft_losses(
     loss_set = torch.stack(set_losses).mean()
 
     # 3. Teacher Rank-KL 蒸馏（在第 0 步对全部 M 个候选做分布对齐）
+    # 先对每个样本的 teacher_scores 做组内 Z-score 标准化，确保跨不同 Teacher 分数量纲时分布锐度一致；
     # 温度 t_temp 越大，分布越平滑；乘以 t_temp^2 是知识蒸馏标准缩放，保证梯度量级不随温度变化
     t_temp = max(float(kl_temperature), 1e-4)
-    teacher_probs = F.softmax(teacher_scores.to(device).float() / t_temp, dim=-1)  # [B, M]
+    t_raw = teacher_scores.to(device).float()
+    t_std = t_raw.std(dim=-1, unbiased=False, keepdim=True)
+    t_norm = torch.where(
+        t_std > 1e-6,
+        (t_raw - t_raw.mean(dim=-1, keepdim=True)) / (t_std + 1e-6),
+        torch.zeros_like(t_raw),
+    )
+    teacher_probs = F.softmax(t_norm / t_temp, dim=-1)  # [B, M]
     student_log_p0 = F.log_softmax(cand_logits[:, 0, :].float() / t_temp, dim=-1)  # [B, M]
     loss_kl = F.kl_div(student_log_p0, teacher_probs, reduction="batchmean") * (t_temp ** 2)
 

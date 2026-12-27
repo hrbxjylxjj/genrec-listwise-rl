@@ -17,5 +17,5 @@ sft:
   # Multi-component SFT loss decomposition
   w_ntp: 0.5
   w_set: 0.5                       # Rewards all remaining positive targets at step t
-  w_rank_kl: 0.2                   # Distills fine-grained teacher ranking across all M candidates
+  w_rank_kl: 0.5                   # Distills fine-grained z-normalized teacher ranking across all M candidates
   kl_temperature: 1.0

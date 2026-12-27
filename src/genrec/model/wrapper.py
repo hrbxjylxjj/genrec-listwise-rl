@@ -30,7 +30,7 @@ import torch.nn.functional as F
 from peft import LoraConfig, PeftModel, get_peft_model
 from transformers import AutoModelForCausalLM, AutoTokenizer, Qwen2Config, Qwen2ForCausalLM
 
-from genrec.data.dataset import make_candidate_tokens
+from genrec.data.dataset import make_candidate_tokens, resolve_candidate_token_ids
 
 
 @dataclass
@@ -54,7 +54,9 @@ class SimpleCharTokenizer:
         vocab = [self.pad_token, self.eos_token, self.unk_token]
         vocab.extend([chr(c) for c in range(32, 127)] + ["\n"])
         self.cand_tokens = make_candidate_tokens(num_candidates)
-        vocab.extend(self.cand_tokens)
+        for tok in self.cand_tokens:
+            if tok not in vocab:
+                vocab.append(tok)
         self._tok2id = {t: i for i, t in enumerate(vocab)}
         self._id2tok = {i: t for i, t in enumerate(vocab)}
         self.pad_token_id = self._tok2id[self.pad_token]
@@ -68,20 +70,7 @@ class SimpleCharTokenizer:
         return self._tok2id.get(tok, self._tok2id[self.unk_token])
 
     def encode(self, text: str, add_special_tokens: bool = True) -> List[int]:
-        ids: List[int] = []
-        i = 0
-        n = len(text)
-        while i < n:
-            if text[i : i + 6] == "<CAND_" and i + 9 <= n and text[i + 8] == ">":
-                tok = text[i : i + 9]
-                if tok in self._tok2id:
-                    ids.append(self._tok2id[tok])
-                    i += 9
-                    continue
-            ch = text[i]
-            ids.append(self._tok2id.get(ch, self._tok2id[self.unk_token]))
-            i += 1
-        return ids
+        return [self._tok2id.get(ch, self._tok2id[self.unk_token]) for ch in text]
 
     def save_pretrained(self, save_dir: str | Path) -> None:
         p = Path(save_dir)
@@ -210,28 +199,23 @@ def load_genrec_model(
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "left"
 
-    old_vocab = len(tokenizer)
     cand_tokens = make_candidate_tokens(num_candidates)
-    num_added = tokenizer.add_special_tokens({"additional_special_tokens": cand_tokens})
+    cand_token_ids = resolve_candidate_token_ids(tokenizer, cand_tokens)
 
     model = AutoModelForCausalLM.from_pretrained(
         model_cfg["model_name"],
         torch_dtype=dtype,
         trust_remote_code=True,
     )
-    if num_added > 0:
-        model.resize_token_embeddings(len(tokenizer))
-        _init_added_embeddings(model, old_vocab)
 
     if model_cfg.get("use_lora", True):
-        # modules_to_save=["embed_tokens", "lm_head"] 至关重要：
-        # 因为 <CAND_00>..<CAND_29> 是新加的 Token，必须放开输入/输出词表层让它们能学出语义表征！
+        # 使用 Qwen 原生预训练单字符槽位（A..Z, a..d），词向量天然正交无需扩充词表，
+        # 既彻底杜绝新 Token 对称性坍缩，又省去解冻 15 万维词表的 1.6GB 优化器显存！
         lora_cfg = LoraConfig(
             r=int(model_cfg.get("lora_r", 16)),
             lora_alpha=int(model_cfg.get("lora_alpha", 32)),
             lora_dropout=float(model_cfg.get("lora_dropout", 0.05)),
             target_modules=list(model_cfg.get("lora_target_modules", ["q_proj", "k_proj", "v_proj", "o_proj"])),
-            modules_to_save=["embed_tokens", "lm_head"],
             bias="none",
             task_type="CAUSAL_LM",
         )
@@ -243,7 +227,6 @@ def load_genrec_model(
         for p in model.parameters():
             p.requires_grad_(False)
 
-    cand_token_ids = [tokenizer.convert_tokens_to_ids(t) for t in cand_tokens]
     return GenRecModelBundle(
         model=model,
         tokenizer=tokenizer,
@@ -279,12 +262,11 @@ def build_tiny_smoke_model(
             lora_alpha=8,
             lora_dropout=0.0,
             target_modules=["q_proj", "v_proj"],
-            modules_to_save=["embed_tokens", "lm_head"],
             bias="none",
             task_type="CAUSAL_LM",
         )
         model = get_peft_model(model, lora_cfg).to(dev)
-    cand_token_ids = [tokenizer.convert_tokens_to_ids(t) for t in tokenizer.cand_tokens]
+    cand_token_ids = resolve_candidate_token_ids(tokenizer, tokenizer.cand_tokens)
     return GenRecModelBundle(
         model=model,
         tokenizer=tokenizer,
@@ -334,7 +316,8 @@ def load_genrec_checkpoint(
                 torch_dtype=dtype,
                 trust_remote_code=True,
             )
-            base.resize_token_embeddings(len(tokenizer))
+            if len(tokenizer) != base.get_input_embeddings().weight.shape[0]:
+                base.resize_token_embeddings(len(tokenizer))
             model = PeftModel.from_pretrained(base, p, is_trainable=trainable).to(device)
         else:
             model = AutoModelForCausalLM.from_pretrained(p, torch_dtype=dtype, trust_remote_code=True).to(device)

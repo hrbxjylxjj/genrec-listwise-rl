@@ -1,0 +1,168 @@
+{
+  "metrics": {
+    "exp0a_ridge_teacher": {
+      "ndcg@3": 0.4381,
+      "ndcg@6": 0.4531,
+      "hitrate@6": 0.902,
+      "genre_diversity": 0.5592,
+      "streak_violation_rate": 0.781,
+      "avg_streak_count": 1.629,
+      "long_tail_novelty": 0.0076,
+      "duplicate_item_rate": 0.0
+    },
+    "exp0b_gbdt_teacher": {
+      "ndcg@3": 0.4868,
+      "ndcg@6": 0.5113,
+      "hitrate@6": 0.934,
+      "genre_diversity": 0.5378,
+      "streak_violation_rate": 0.808,
+      "avg_streak_count": 1.715,
+      "long_tail_novelty": 0.0097,
+      "duplicate_item_rate": 0.0
+    },
+    "exp0c_gbdt_plus_mmr": {
+      "ndcg@3": 0.4475,
+      "ndcg@6": 0.4505,
+      "hitrate@6": 0.916,
+      "genre_diversity": 0.6997,
+      "streak_violation_rate": 0.006,
+      "avg_streak_count": 0.008,
+      "long_tail_novelty": 0.0107,
+      "duplicate_item_rate": 0.0
+    },
+    "exp1_sft_ntp": {
+      "ndcg@3": 0.5476,
+      "ndcg@6": 0.5673,
+      "hitrate@6": 0.951,
+      "genre_diversity": 0.4665,
+      "streak_violation_rate": 0.877,
+      "avg_streak_count": 2.282,
+      "long_tail_novelty": 0.0205,
+      "duplicate_item_rate": 0.0,
+      "avg_entropy": 2.3392,
+      "latency_ms_per_req": 40.12,
+      "shuffle_invariance": 0.7574
+    },
+    "exp2_sft_set_kl": {
+      "ndcg@3": 0.5288,
+      "ndcg@6": 0.5572,
+      "hitrate@6": 0.943,
+      "genre_diversity": 0.4803,
+      "streak_violation_rate": 0.872,
+      "avg_streak_count": 2.258,
+      "long_tail_novelty": 0.0172,
+      "duplicate_item_rate": 0.0,
+      "avg_entropy": 2.282,
+      "latency_ms_per_req": 39.77,
+      "shuffle_invariance": 0.7694
+    },
+    "exp3a_rl_grpo": {
+      "ndcg@3": 0.4798,
+      "ndcg@6": 0.4322,
+      "hitrate@6": 0.899,
+      "genre_diversity": 0.8008,
+      "streak_violation_rate": 0.41,
+      "avg_streak_count": 0.519,
+      "long_tail_novelty": 0.0345,
+      "duplicate_item_rate": 0.0,
+      "avg_entropy": 1.1331,
+      "latency_ms_per_req": 39.41,
+      "shuffle_invariance": 0.6709
+    },
+    "exp3b_rl_gdpo": {
+      "ndcg@3": 0.4695,
+      "ndcg@6": 0.3998,
+      "hitrate@6": 0.879,
+      "genre_diversity": 0.7243,
+      "streak_violation_rate": 0.553,
+      "avg_streak_count": 0.817,
+      "long_tail_novelty": 0.1452,
+      "duplicate_item_rate": 0.0,
+      "avg_entropy": 1.3452,
+      "latency_ms_per_req": 40.35,
+      "shuffle_invariance": 0.6645
+    }
+  },
+  "diagnostics": {
+    "exp1_sft_ntp": {
+      "shuffle_invariance": 0.7574,
+      "reward_hacking": {
+        "inspected": 100,
+        "hack_count": 0,
+        "hack_rate": 0.0,
+        "examples": []
+      }
+    },
+    "exp2_sft_set_kl": {
+      "shuffle_invariance": 0.7694,
+      "reward_hacking": {
+        "inspected": 100,
+        "hack_count": 0,
+        "hack_rate": 0.0,
+        "examples": []
+      }
+    },
+    "exp3a_rl_grpo": {
+      "shuffle_invariance": 0.6709,
+      "reward_hacking": {
+        "inspected": 100,
+        "hack_count": 17,
+        "hack_rate": 0.17,
+        "examples": [
+          {
+            "user_id": 5566,
+            "ndcg": 0.1943,
+            "genre_diversity": 1.0,
+            "long_tail_novelty": 0.0401,
+            "picked_genres": ["Action", "Animation", "Comedy", "Documentary", "Adventure", "Horror"]
+          },
+          {
+            "user_id": 4343,
+            "ndcg": 0.0,
+            "genre_diversity": 0.8333,
+            "long_tail_novelty": 0.0,
+            "picked_genres": ["Western", "Children's", "Mystery", "Animation", "Action", "Action"]
+          },
+          {
+            "user_id": 1886,
+            "ndcg": 0.2038,
+            "genre_diversity": 1.0,
+            "long_tail_novelty": 0.1141,
+            "picked_genres": ["Comedy", "Action", "Drama", "Adventure", "Documentary", "Crime"]
+          }
+        ]
+      }
+    },
+    "exp3b_rl_gdpo": {
+      "shuffle_invariance": 0.6645,
+      "reward_hacking": {
+        "inspected": 100,
+        "hack_count": 18,
+        "hack_rate": 0.18,
+        "examples": [
+          {
+            "user_id": 5566,
+            "ndcg": 0.1745,
+            "genre_diversity": 0.8333,
+            "long_tail_novelty": 0.2484,
+            "picked_genres": ["Comedy", "Animation", "Thriller", "Drama", "Documentary", "Comedy"]
+          },
+          {
+            "user_id": 4343,
+            "ndcg": 0.0,
+            "genre_diversity": 1.0,
+            "long_tail_novelty": 0.0715,
+            "picked_genres": ["Western", "Children's", "Mystery", "Comedy", "Animation", "Horror"]
+          },
+          {
+            "user_id": 1886,
+            "ndcg": 0.0,
+            "genre_diversity": 0.8333,
+            "long_tail_novelty": 0.2435,
+            "picked_genres": ["Comedy", "Adventure", "Documentary", "Thriller", "Crime", "Comedy"]
+          }
+        ]
+      }
+    }
+  }
+}

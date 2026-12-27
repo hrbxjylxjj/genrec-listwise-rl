@@ -1,0 +1,22 @@
+# Exp 1: Pure NTP SFT baseline (standard autoregressive Cross-Entropy)
+base_config: "configs/base.yaml"
+exp_name: "exp1_sft_ntp"
+output_dir: "outputs/exp1_sft_ntp"
+
+sft:
+  epochs: 2
+  batch_size: 4
+  grad_accum_steps: 4
+  learning_rate: 2.0e-4
+  embedding_lr: 5.0e-4             # Higher LR for newly added <CAND_i> index tokens
+  weight_decay: 0.01
+  warmup_ratio: 0.05
+  max_grad_norm: 1.0
+  log_every: 25
+  eval_every: 200
+  # Loss weights
+  w_ntp: 1.0
+  w_set: 0.0
+  w_rank_kl: 0.0
+  kl_temperature: 1.0
+  candidate_only_ce: true          # Restrict logits to the M candidate index tokens

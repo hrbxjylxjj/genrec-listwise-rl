@@ -1,0 +1,29 @@
+# Shared base configuration for Generative Unified Rank-Rerank (Single RTX 4090)
+seed: 42
+
+data:
+  dataset: "movielens-1m"          # "movielens-1m" or "synthetic"
+  data_dir: "data/processed"
+  raw_dir: "data/raw"
+  num_candidates: 30               # Candidate pool size M (slot tokens <CAND_00>..<CAND_29>)
+  list_len: 6                      # Output list length K
+  max_history: 15                  # Recent user interactions included in prompt
+  min_user_interactions: 25
+  max_train_samples: 8000          # Fast 4090 budget (~15-25 min/epoch); set null for full
+  max_val_samples: 1000
+  max_test_samples: 1000
+  shuffle_candidates: true         # Randomize candidate slots to eliminate position bias
+
+model:
+  model_name: "Qwen/Qwen2.5-0.5B-Instruct"  # Also supports "Qwen/Qwen3-0.6B"
+  dtype: "bfloat16"                # Auto-falls back to float32 on CPU
+  use_lora: true
+  lora_r: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  lora_target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+  max_prompt_tokens: 1024
+
+eval:
+  ks: [3, 6]
+  shuffle_invariance_samples: 100

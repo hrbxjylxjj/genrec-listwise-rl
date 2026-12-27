@@ -1,0 +1,22 @@
+# Exp 2: Unified Rank-Rerank SFT (NTP + Order-Agnostic Set Loss + Teacher Rank-KL)
+base_config: "configs/base.yaml"
+exp_name: "exp2_sft_set_kl"
+output_dir: "outputs/exp2_sft_set_kl"
+
+sft:
+  epochs: 2
+  batch_size: 4
+  grad_accum_steps: 4
+  learning_rate: 2.0e-4
+  embedding_lr: 5.0e-4
+  weight_decay: 0.01
+  warmup_ratio: 0.05
+  max_grad_norm: 1.0
+  log_every: 25
+  eval_every: 200
+  # Multi-component SFT loss decomposition
+  w_ntp: 0.5
+  w_set: 0.5                       # Rewards all remaining positive targets at step t
+  w_rank_kl: 0.2                   # Distills fine-grained teacher ranking across all M candidates
+  kl_temperature: 1.0
+  candidate_only_ce: true

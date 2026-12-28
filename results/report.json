@@ -40,7 +40,7 @@
       "long_tail_novelty": 0.0205,
       "duplicate_item_rate": 0.0,
       "avg_entropy": 2.3392,
-      "latency_ms_per_req": 40.12,
+      "latency_ms_per_req": 40.34,
       "shuffle_invariance": 0.7574
     },
     "exp2_sft_set_kl": {
@@ -53,34 +53,34 @@
       "long_tail_novelty": 0.0172,
       "duplicate_item_rate": 0.0,
       "avg_entropy": 2.282,
-      "latency_ms_per_req": 39.77,
+      "latency_ms_per_req": 39.6,
       "shuffle_invariance": 0.7694
     },
     "exp3a_rl_grpo": {
-      "ndcg@3": 0.4798,
-      "ndcg@6": 0.4322,
-      "hitrate@6": 0.899,
-      "genre_diversity": 0.8008,
-      "streak_violation_rate": 0.41,
-      "avg_streak_count": 0.519,
-      "long_tail_novelty": 0.0345,
+      "ndcg@3": 0.5413,
+      "ndcg@6": 0.5691,
+      "hitrate@6": 0.954,
+      "genre_diversity": 0.4937,
+      "streak_violation_rate": 0.851,
+      "avg_streak_count": 2.091,
+      "long_tail_novelty": 0.0169,
       "duplicate_item_rate": 0.0,
-      "avg_entropy": 1.1331,
-      "latency_ms_per_req": 39.41,
-      "shuffle_invariance": 0.6709
+      "avg_entropy": 1.4654,
+      "latency_ms_per_req": 39.96,
+      "shuffle_invariance": 0.7726
     },
     "exp3b_rl_gdpo": {
-      "ndcg@3": 0.4695,
-      "ndcg@6": 0.3998,
-      "hitrate@6": 0.879,
-      "genre_diversity": 0.7243,
-      "streak_violation_rate": 0.553,
-      "avg_streak_count": 0.817,
-      "long_tail_novelty": 0.1452,
+      "ndcg@3": 0.5424,
+      "ndcg@6": 0.5647,
+      "hitrate@6": 0.949,
+      "genre_diversity": 0.5107,
+      "streak_violation_rate": 0.844,
+      "avg_streak_count": 1.963,
+      "long_tail_novelty": 0.0205,
       "duplicate_item_rate": 0.0,
-      "avg_entropy": 1.3452,
-      "latency_ms_per_req": 40.35,
-      "shuffle_invariance": 0.6645
+      "avg_entropy": 1.722,
+      "latency_ms_per_req": 39.69,
+      "shuffle_invariance": 0.8084
     }
   },
   "diagnostics": {
@@ -103,65 +103,21 @@
       }
     },
     "exp3a_rl_grpo": {
-      "shuffle_invariance": 0.6709,
+      "shuffle_invariance": 0.7726,
       "reward_hacking": {
         "inspected": 100,
-        "hack_count": 17,
-        "hack_rate": 0.17,
-        "examples": [
-          {
-            "user_id": 5566,
-            "ndcg": 0.1943,
-            "genre_diversity": 1.0,
-            "long_tail_novelty": 0.0401,
-            "picked_genres": ["Action", "Animation", "Comedy", "Documentary", "Adventure", "Horror"]
-          },
-          {
-            "user_id": 4343,
-            "ndcg": 0.0,
-            "genre_diversity": 0.8333,
-            "long_tail_novelty": 0.0,
-            "picked_genres": ["Western", "Children's", "Mystery", "Animation", "Action", "Action"]
-          },
-          {
-            "user_id": 1886,
-            "ndcg": 0.2038,
-            "genre_diversity": 1.0,
-            "long_tail_novelty": 0.1141,
-            "picked_genres": ["Comedy", "Action", "Drama", "Adventure", "Documentary", "Crime"]
-          }
-        ]
+        "hack_count": 0,
+        "hack_rate": 0.0,
+        "examples": []
       }
     },
     "exp3b_rl_gdpo": {
-      "shuffle_invariance": 0.6645,
+      "shuffle_invariance": 0.8084,
       "reward_hacking": {
         "inspected": 100,
-        "hack_count": 18,
-        "hack_rate": 0.18,
-        "examples": [
-          {
-            "user_id": 5566,
-            "ndcg": 0.1745,
-            "genre_diversity": 0.8333,
-            "long_tail_novelty": 0.2484,
-            "picked_genres": ["Comedy", "Animation", "Thriller", "Drama", "Documentary", "Comedy"]
-          },
-          {
-            "user_id": 4343,
-            "ndcg": 0.0,
-            "genre_diversity": 1.0,
-            "long_tail_novelty": 0.0715,
-            "picked_genres": ["Western", "Children's", "Mystery", "Comedy", "Animation", "Horror"]
-          },
-          {
-            "user_id": 1886,
-            "ndcg": 0.0,
-            "genre_diversity": 0.8333,
-            "long_tail_novelty": 0.2435,
-            "picked_genres": ["Comedy", "Adventure", "Documentary", "Thriller", "Crime", "Comedy"]
-          }
-        ]
+        "hack_count": 0,
+        "hack_rate": 0.0,
+        "examples": []
       }
     }
   }

@@ -5,7 +5,7 @@ data:
   dataset: "movielens-1m"          # "movielens-1m" or "synthetic"
   data_dir: "data/processed"
   raw_dir: "data/raw"
-  num_candidates: 30               # Candidate pool size M (slot tokens <CAND_00>..<CAND_29>)
+  num_candidates: 30               # Candidate pool size M (native pretrained slot letters A..Z, a..d)
   list_len: 6                      # Output list length K
   max_history: 8                   # Recent user interactions included in prompt
   min_user_interactions: 25

@@ -66,9 +66,9 @@ class ListwiseRewardEngine:
         idcg = sum((2.0 ** float(r) - 1.0) / math.log2(rank + 2.0) for rank, r in enumerate(ideal_rels))
         r_rel = dcg / max(idcg, 1e-8)
 
-        # 2. 列表级品类多样性 − 连续同品类惩罚（核心 Listwise 信号）
-        # 例如 [Action, Action, Comedy, Drama] 和 [Action, Comedy, Action, Drama] 集合完全一样，
-        # 但前者有 1 次连续同品类（streaks=1）会被扣分，后者完美交错（streaks=0）拿满分！
+        # 2. 列表级品类多样性 − 连续同品类惩罚（加 Relevance Gate 防垃圾大杂烩刷分！）
+        # 当相关性 r_rel=1.0 时门控系数为 1.0；当 r_rel=0.0（全选无关负样本）时门控系数降为 0.20，
+        # 彻底堵死“随便凑 6 个不同品类负样本白拿多样性满分”的 Reward Hacking 漏洞！
         primary_genres = [self.items[int(candidates[s])]["primary_genre"] for s in chosen_slots]
         unique_ratio = len(set(primary_genres)) / float(k_len)
 
@@ -76,11 +76,16 @@ class ListwiseRewardEngine:
         for i in range(1, k_len):
             if primary_genres[i] == primary_genres[i - 1]:
                 streaks += 1
-        r_div = max(0.0, unique_ratio - self.streak_penalty * (streaks / max(k_len - 1, 1)))
+        raw_div = max(0.0, unique_ratio - self.streak_penalty * (streaks / max(k_len - 1, 1)))
+        r_div = raw_div * (0.20 + 0.80 * r_rel)
 
-        # 3. 稀疏长尾新颖度（刻意乘 0.20 压小尺度，模拟真实推荐里“稠密点击 vs 稀疏生态/长尾指标”的量纲差）
-        nov_vals = [float(self.items[int(candidates[s])]["novelty"]) for s in chosen_slots]
-        r_nov = 0.20 * (sum(nov_vals) / float(k_len))
+        # 3. 相关性门控稀疏长尾新颖度（只给“用户真喜欢的长尾好片”发全额奖，冷门负样本仅给 0.05×！）
+        # 保留 0.20 尺度缩放以模拟真实推荐“稠密主指标 vs 稀疏生态目标”的量纲差，检验 GDPO vs GRPO
+        gated_nov_vals = [
+            float(self.items[int(candidates[s])]["novelty"]) * (1.0 if float(relevances[s]) > 0.0 else 0.05)
+            for s in chosen_slots
+        ]
+        r_nov = 0.20 * (sum(gated_nov_vals) / float(k_len))
 
         total = (
             self.weights["relevance"] * r_rel

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
 
 echo "=== [Step 0] Preparing MovieLens-1M + Pointwise Teacher & MMR Baselines ==="
 python scripts/prepare_data.py --config configs/base.yaml

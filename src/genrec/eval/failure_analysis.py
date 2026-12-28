@@ -153,7 +153,7 @@ def run_failure_analysis(
         "# Failure Analysis & Diagnostic Report",
         "",
         "## 1. Position Bias Audit (Shuffle Invariance Jaccard ↑)",
-        "Measures whether the generative ranker selects the same items when candidate slots `<CAND_00>..<CAND_M>` are randomly re-shuffled.",
+        "Measures whether the generative ranker selects the same items when candidate slot letters (`A..d`) are randomly re-shuffled.",
         "",
     ]
     for name, diag in diagnostics.items():

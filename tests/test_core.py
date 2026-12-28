@@ -171,3 +171,22 @@ def test_prefix_kv_cache_sharing_matches_naive_rollout() -> None:
     assert torch.equal(slots_shared, slots_naive)
     assert torch.allclose(lp_shared, lp_naive, atol=1e-5)
     assert torch.allclose(ent_shared, ent_naive, atol=1e-5)
+
+
+def test_relevance_gated_reward_blocks_irrelevant_hacking() -> None:
+    """Diverse/niche lists made of irrelevant negative items must be heavily gated down vs relevant lists."""
+    items = {
+        1: {"primary_genre": "Action", "novelty": 0.9},
+        2: {"primary_genre": "Comedy", "novelty": 0.9},
+        3: {"primary_genre": "Drama", "novelty": 0.9},
+        4: {"primary_genre": "Sci-Fi", "novelty": 0.9},
+    }
+    engine = ListwiseRewardEngine(items=items, weights={"relevance": 0.60, "diversity": 0.25, "novelty": 0.15}, streak_penalty=0.40)
+    cands = [1, 2, 3, 4]
+
+    r_good = engine.score_list(cands, [1.0, 1.0, 1.0, 1.0], [0, 1, 2, 3])
+    r_hack = engine.score_list(cands, [0.0, 0.0, 0.0, 0.0], [0, 1, 2, 3])
+
+    assert r_good.diversity > 4.0 * r_hack.diversity
+    assert r_good.novelty > 10.0 * r_hack.novelty
+    assert r_good.total_weighted > 10.0 * r_hack.total_weighted

@@ -197,7 +197,19 @@ def run_rl_training(
     for p in ref_bundle.model.parameters():
         p.requires_grad_(False)
 
-    best_score = -1e9
+    # 先测一步初始 SFT 验证集 NDCG，作为 Guardrail 护栏基准（防选优把 Reward Hacking 崩盘点当 best！）
+    ndcg_guardrail_ratio = float(rl_cfg.get("ndcg_guardrail_ratio", 0.92))
+    init_val = evaluate_model_on_dataset(
+        policy_bundle, val_dataset, list_len=list_len, ks=eval_ks, reward_engine=reward_engine
+    )
+    init_ndcg = float(init_val.get(f"ndcg@{list_len}", 0.0))
+    ndcg_floor = init_ndcg * ndcg_guardrail_ratio
+    with log_file.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"stage": "rl_val_init", "algorithm": algorithm, "step": 0, "ndcg_floor": round(ndcg_floor, 4), **init_val}) + "\n")
+    policy_bundle.model.train()
+
+    best_score = float(init_val["val_reward_total"])
+    save_genrec_checkpoint(policy_bundle, out_path / "best", extra_meta={"val_metrics": init_val})
     n_train = len(train_dataset)
     rng = random.Random(int(cfg.get("seed", 42)))
     order = list(range(n_train))
@@ -348,7 +360,8 @@ def run_rl_training(
                 clip=f"{avg_log['clip_frac']:.2f}",
             )
 
-        # === 第 6 步：验证集评估（直接复用同一个 reward_engine 挑最优模型，保证训练与验证口径 100% 一致）===
+        # === 第 6 步：带相关性护栏（Guardrail）的验证集选优 ===
+        # 只有当主指标 ndcg@K 守住 ndcg_floor（默认 >= SFT 的 92%）时，才按 val_reward_total 刷新 best！
         if eval_every > 0 and step % eval_every == 0:
             val_metrics = evaluate_model_on_dataset(
                 policy_bundle, val_dataset, list_len=list_len, ks=eval_ks, reward_engine=reward_engine
@@ -356,7 +369,8 @@ def run_rl_training(
             with log_file.open("a", encoding="utf-8") as f:
                 f.write(json.dumps({"stage": "rl_val", "algorithm": algorithm, "step": step, **val_metrics}) + "\n")
             sc = val_metrics["val_reward_total"]
-            if sc > best_score:
+            cur_ndcg = float(val_metrics.get(f"ndcg@{list_len}", 0.0))
+            if cur_ndcg >= ndcg_floor and sc > best_score:
                 best_score = sc
                 save_genrec_checkpoint(policy_bundle, out_path / "best", extra_meta={"val_metrics": val_metrics})
             policy_bundle.model.train()
@@ -368,7 +382,8 @@ def run_rl_training(
         f.write(json.dumps({"stage": "rl_val_final", "algorithm": algorithm, "step": max_steps, **final_val}) + "\n")
 
     sc = final_val["val_reward_total"]
-    if sc >= best_score or not (out_path / "best").exists():
+    cur_ndcg = float(final_val.get(f"ndcg@{list_len}", 0.0))
+    if (cur_ndcg >= ndcg_floor and sc >= best_score) or not (out_path / "best").exists():
         best_score = sc
         save_genrec_checkpoint(policy_bundle, out_path / "best", extra_meta={"val_metrics": final_val})
     save_genrec_checkpoint(policy_bundle, out_path / "last", extra_meta={"val_metrics": final_val})

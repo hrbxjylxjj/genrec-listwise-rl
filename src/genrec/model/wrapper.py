@@ -1,19 +1,16 @@
-"""LLM + LoRA + 单 Token 候选索引扩展 + 省显存前向 + 约束解码（Constrained Decoding）。
+"""LLM + LoRA + 原生预训练单字符槽位 + 省显存前向 + Prefix KV-Cache 共享约束解码。
 
 【核心架构直觉（为什么这样设计？）】
-1. 为什么给词表扩充 M 个独立 Token（<CAND_00> .. <CAND_29>）？
-   - 如果直接让 LLM 输出电影标题文本，既慢又容易编造候选池里不存在的片名（幻觉）；
-   - 给每个候选槽位分配 1 个专属 Token 后，生成 6 条推荐只需要解码 6 个 Token！
-     而且可以精确取出这 M=30 个候选的打分向量，无缝衔接 Set Loss、Rank-KL 和 Listwise RL。
+1. 为什么用原生预训练单字符槽位（A..Z, a..d）配合 Causal Letter-Last，而不是新扩 <CAND_i> 词表？
+   - 直接输出电影标题既慢又容易编造池外片名（幻觉）；而新扩 30 个特殊 Token 用均值初始化易触发对称性坍缩；
+   - 使用 Qwen 原生预训练正交单字符槽位并放在候选行尾（`- Title [Genre] score=0.42 pop=niche => A`），
+     既保持 6 步极速生成与零幻觉，又消除 2-Hop 因果检索瓶颈并省去解冻 15 万维词表的 ~1.6 GB 优化器显存！
 2. 为什么前向要先切出最后 K 个位置的隐藏态再乘 lm_head？（24GB 4090 防 OOM 关键！）
-   - Qwen 词表大小 V ≈ 152,000。如果直接跑 model(full_ids)，会对整段 ~900 长度的 Prompt 也算全词表 Logits，
-     RL 批次 32 × 900 × 152,000 × 4B ≈ 17.5 GB，单张 Logits 就把 24GB 显存打爆！
-   - 实际上我们只需要最后 K=6 个决策位置的 Logits。先过 Transformer 骨干拿到 hidden_state，
-     只切出 [B, 6, H] 再乘 lm_head，显存瞬间缩小 150 倍（<120 MB），且梯度 100% 数学等价！
-3. 什么是约束解码（Constrained Decoding）？
-   - 解码第 t 步时，把前 t-1 步已经选过的候选槽位对应的 logit 强行 Mask 成 -1e9（概率变为 0），
-     保证无论是离线 RL 随机试排（greedy=False）还是线上推理吐 Top-1（greedy=True），
-     产出的列表 100% 无重复、100% 落在合法候选池内！
+   - Qwen 词表大小 V ≈ 152,000。先过 Transformer 骨干拿到 hidden_state，
+     只切出 [B, K, H] 再乘 lm_head，显存缩小 100 倍以上，且梯度 100% 数学等价！
+3. 什么是 Prefix KV-Cache 共享与约束解码（Constrained Decoding）？
+   - Step 0 只对 B 条去重 Prompt 做 1 次 Prefill，再沿 batch 维复制 G 份 KV-Cache 进行后续 K-1 步轻量 Decode（Prefill 降 8×）；
+   - 解码第 t 步把前 t-1 步已选槽位 Mask 成 -1e9，保证输出列表 100% 无重复、100% 落在合法候选池内！
 """
 
 from __future__ import annotations
@@ -90,20 +87,6 @@ def _resolve_dtype(dtype_str: str, device: torch.device) -> torch.dtype:
         "float32": torch.float32,
     }
     return mapping.get(dtype_str, torch.bfloat16)
-
-
-def _init_added_embeddings(model: nn.Module, old_vocab_size: int) -> None:
-    """用原词表所有 Token 向量的均值来初始化新增的 <CAND_i> 向量，避免随机大噪声震荡起步。"""
-    in_emb = model.get_input_embeddings()
-    with torch.no_grad():
-        mean_in = in_emb.weight[:old_vocab_size].mean(dim=0, keepdim=True)
-        in_emb.weight[old_vocab_size:] = mean_in
-
-    out_emb = model.get_output_embeddings()
-    if out_emb is not None and out_emb.weight.data_ptr() != in_emb.weight.data_ptr():
-        with torch.no_grad():
-            mean_out = out_emb.weight[:old_vocab_size].mean(dim=0, keepdim=True)
-            out_emb.weight[old_vocab_size:] = mean_out
 
 
 def _get_backbone_and_head(model: nn.Module) -> Tuple[Optional[nn.Module], Optional[nn.Module]]:
